@@ -710,8 +710,6 @@ const AGENT_ENVIRONMENT: [(&str, &str); 2] = [("AGENT", "goose"), ("GOOSE_TERMIN
 
 fn apply_session_environment(command: &mut tokio::process::Command, session_id: Option<&str>) {
     command.envs(AGENT_ENVIRONMENT);
-    // With it, a command could approve its own agent's requests on the server.
-    command.env_remove("GOOSE_SERVER__SECRET_KEY");
     if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
         command.env("AGENT_SESSION_ID", session_id);
     } else {

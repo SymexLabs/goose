@@ -11,7 +11,10 @@ use axum::{Json, Router};
 use futures::StreamExt;
 use serde::Deserialize;
 
-use super::protocol::{Command, CommandAccepted, CreateSession, DaemonError, EventId, SessionInfo};
+use super::protocol::{
+    Command, CommandAccepted, CreateSession, DaemonError, EventId, SessionInfo, SessionSettings,
+    UpdateSettings,
+};
 use super::DaemonHub;
 
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
@@ -80,6 +83,10 @@ pub fn routes(hub: Arc<DaemonHub>) -> Router {
     Router::new()
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route("/v1/sessions/{id}", get(get_session))
+        .route(
+            "/v1/sessions/{id}/settings",
+            get(get_settings).patch(update_settings),
+        )
         .route("/v1/sessions/{id}/commands", post(send_command))
         .route("/v1/sessions/{id}/events", get(stream_events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -106,6 +113,22 @@ async fn get_session(
     Path(session_id): Path<String>,
 ) -> Result<Json<SessionInfo>, ApiError> {
     Ok(Json(hub.session(&session_id).await?))
+}
+
+async fn get_settings(
+    State(hub): State<Arc<DaemonHub>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<SessionSettings>, ApiError> {
+    Ok(Json(hub.settings(&session_id).await?))
+}
+
+async fn update_settings(
+    State(hub): State<Arc<DaemonHub>>,
+    Path(session_id): Path<String>,
+    update: Result<Json<UpdateSettings>, JsonRejection>,
+) -> Result<Json<SessionSettings>, ApiError> {
+    let Json(update) = update?;
+    Ok(Json(hub.update_settings(&session_id, update).await?))
 }
 
 async fn send_command(
@@ -180,6 +203,7 @@ mod tests {
     const SECRET: &str = "test-secret-token";
     const JSON: (&str, &str) = ("content-type", "application/json");
     const TOKEN: (&str, &str) = ("x-secret-key", SECRET);
+    const LOCAL_HOST: (&str, &str) = ("host", "127.0.0.1:3284");
     const START: &str = r#"{"type":"start","prompt":"hi"}"#;
 
     fn serve_router(require_token: bool) -> crate::acp::transport::ServeRouter {
@@ -235,6 +259,8 @@ mod tests {
             (Method::GET, "/v1/sessions"),
             (Method::POST, "/v1/sessions"),
             (Method::GET, "/v1/sessions/s"),
+            (Method::GET, "/v1/sessions/s/settings"),
+            (Method::PATCH, "/v1/sessions/s/settings"),
             (Method::POST, "/v1/sessions/s/commands"),
             (Method::GET, "/v1/sessions/s/events"),
             (Method::GET, "/v1/sessions/s/events?token=wrong"),
@@ -254,7 +280,7 @@ mod tests {
         for require_token in [true, false] {
             let serve = serve_router(require_token);
             for uri in ["/v1/sessions", "/v1/sessions/s/commands", "/v1/shutdown"] {
-                let headers = [foreign, JSON, TOKEN];
+                let headers = [foreign, LOCAL_HOST, JSON, TOKEN];
                 let response = send(&serve.router, Method::POST, uri, &headers, START).await;
                 assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
             }
@@ -265,7 +291,7 @@ mod tests {
     #[tokio::test]
     async fn an_opaque_origin_needs_the_token() {
         let _root = IsolatedPathRoot::new();
-        let headers = [("origin", "null"), TOKEN];
+        let headers = [("origin", "null"), LOCAL_HOST, TOKEN];
 
         let open = serve_router(false);
         let response = send(&open.router, Method::POST, "/v1/shutdown", &headers, "").await;
@@ -275,6 +301,36 @@ mod tests {
         let response = send(&secured.router, Method::POST, "/v1/shutdown", &headers, "").await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert!(secured.shutdown.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn without_a_token_the_host_must_be_local() {
+        let _root = IsolatedPathRoot::new();
+        let uri = "/v1/sessions/none";
+
+        let open = serve_router(false);
+        for host in [
+            "localhost",
+            "LocalHost:3284",
+            "127.0.0.1:3284",
+            "[::1]:3284",
+        ] {
+            let response = send(&open.router, Method::GET, uri, &[("host", host)], "").await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{host}");
+        }
+        for host in [
+            "evil.example:3284",
+            "127.0.0.1.evil.example",
+            "localhost.evil",
+        ] {
+            let response = send(&open.router, Method::GET, uri, &[("host", host)], "").await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host}");
+        }
+
+        let secured = serve_router(true);
+        let headers = [("host", "goose.example"), TOKEN];
+        let response = send(&secured.router, Method::GET, uri, &headers, "").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -308,6 +364,29 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(allowed.contains("last-event-id") && allowed.contains("x-secret-key"));
+    }
+
+    #[tokio::test]
+    async fn preflight_allows_changing_settings_from_a_loopback_page() {
+        let _root = IsolatedPathRoot::new();
+        let serve = serve_router(true);
+
+        let response = send(
+            &serve.router,
+            Method::OPTIONS,
+            "/v1/sessions/s/settings",
+            &[
+                ("origin", "http://localhost:5173"),
+                ("access-control-request-method", "PATCH"),
+            ],
+            "",
+        )
+        .await;
+
+        let allowed = response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS]
+            .to_str()
+            .unwrap();
+        assert!(allowed.contains("PATCH"));
     }
 
     #[tokio::test]
@@ -366,14 +445,17 @@ mod tests {
         let _root = IsolatedPathRoot::new();
         let serve = serve_router(true);
 
-        let response = send(
-            &serve.router,
-            Method::GET,
-            "/v1/sessions/none",
-            &[TOKEN],
-            "",
-        )
-        .await;
-        assert_error(response, StatusCode::NOT_FOUND).await;
+        for (method, uri, body) in [
+            (Method::GET, "/v1/sessions/none", ""),
+            (Method::GET, "/v1/sessions/none/settings", ""),
+            (
+                Method::PATCH,
+                "/v1/sessions/none/settings",
+                r#"{"mode":"auto"}"#,
+            ),
+        ] {
+            let response = send(&serve.router, method, uri, &[TOKEN, JSON], body).await;
+            assert_error(response, StatusCode::NOT_FOUND).await;
+        }
     }
 }

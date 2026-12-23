@@ -231,6 +231,7 @@ Start or resume interactive chat sessions.
 - **`--fork`**: Create a new duplicate session with copied history. Must be used with `--resume`. Provide `--name` or `--session-id` to fork a specific session. Otherwise, forks the most recent session.
 - **`--history`**: Show previous messages when resuming a session
 - **`--tui`**: Use the full terminal UI, with a persistent input box, live tool status, and inline approval dialogs. Set `GOOSE_CLI_TUI` to `true` to make it the default. Type `/help` inside it for commands and shortcuts.
+- **`--daemon`**: Run the session in the [background daemon](#daemon-command), which is started if necessary. Needs `--tui` (or `GOOSE_CLI_TUI=true`). `Ctrl+D` and `/exit` detach and leave a run going; open the session again with `--resume` to see what happened and continue live. Cannot be combined with `--fork`, `--edit`, `--debug`, or the options that choose extensions, provider, model, system prompt, limits, or container.
 - **`--container <container_id>`**: Run extensions inside a [Docker container](/docs/tutorials/goose-in-docker#running-extensions-in-docker-containers).
 - **`--debug`**: Enable debug mode to output complete tool responses, detailed parameter values, and full file paths
 - **`--max-tool-repetitions <NUMBER>`**: Set the maximum number of times the same tool can be called consecutively with identical parameters. Helps prevent infinite loops.
@@ -245,6 +246,10 @@ Start or resume interactive chat sessions.
 ```bash
 # Start a basic session
 goose session -n my-project
+
+# Start a session that keeps working when you leave it, and return to it
+goose session --tui --daemon -n my-project
+goose session --tui --daemon --resume -n my-project
 
 # Resume a previous session
 goose session --resume -n my-project

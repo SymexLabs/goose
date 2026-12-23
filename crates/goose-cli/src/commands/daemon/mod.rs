@@ -1,42 +1,34 @@
+pub(crate) mod client;
+
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anstream::adapter::strip_str;
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use console::style;
-use goose::config::paths::Paths;
-use goose::config::Config;
 use goose::conversation::message::{
     ActionRequiredData, Message, MessageContent, SystemNotificationType, ToolNameParts,
 };
 use goose::conversation::Conversation;
-use goose::daemon::protocol::{
-    Command, CommandAccepted, CreateSession, Event, EventId, RunOutcome, SessionInfo,
-};
+use goose::daemon::protocol::{Command, CreateSession, Event, EventId, RunOutcome};
 use goose::permission::Permission;
-use reqwest::{Method, RequestBuilder, Response, StatusCode};
+use reqwest::Method;
 use rmcp::model::{JsonObject, Role};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout_at};
 
-use crate::cli::{generate_serve_secret_key, GOOSE_SERVER_SECRET_KEY_ENV};
+use client::{
+    inspect, launch, process_is_alive, unresponsive_message, Daemon, DaemonClient, DaemonState,
+    EventSource, Launch, Received, StateDir, DEFAULT_PORT, POLL_INTERVAL,
+};
 
-const START_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-const MIN_RECONNECT_DELAY: Duration = Duration::from_millis(250);
-const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const OUTCOME_TIMEOUT: Duration = Duration::from_secs(2);
-const STARTUP_LOG_LINES: usize = 30;
 const RESET_MESSAGES: usize = 6;
 const MAX_ARGUMENT_CHARS: usize = 160;
 
@@ -44,7 +36,7 @@ const MAX_ARGUMENT_CHARS: usize = 160;
 pub enum DaemonCommand {
     /// Start the daemon in the background
     Start {
-        #[arg(long, default_value = "3284")]
+        #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
     },
 
@@ -107,7 +99,7 @@ pub enum DaemonCommand {
 }
 
 pub async fn handle_daemon_command(command: DaemonCommand) -> Result<()> {
-    let dir = StateDir(Paths::state_dir());
+    let dir = StateDir::current();
     match command {
         DaemonCommand::Start { port } => start(&dir, port).await,
         DaemonCommand::Stop => stop(&dir).await,
@@ -117,8 +109,8 @@ pub async fn handle_daemon_command(command: DaemonCommand) -> Result<()> {
             prompt,
             session,
             detach,
-        } => run(dir, prompt, session, detach).await,
-        DaemonCommand::Attach { session, after } => attach(dir, session, after).await,
+        } => run(&dir, prompt, session, detach).await,
+        DaemonCommand::Attach { session, after } => attach(&dir, session, after).await,
         DaemonCommand::Cancel { session } => cancel(&dir, &session).await,
         DaemonCommand::Approve {
             session,
@@ -146,127 +138,22 @@ pub async fn handle_daemon_command(command: DaemonCommand) -> Result<()> {
 }
 
 async fn start(dir: &StateDir, port: u16) -> Result<()> {
-    ensure_plain_http()?;
-    std::fs::create_dir_all(&dir.0)
-        .with_context(|| format!("cannot create {}", dir.0.display()))?;
-    let _lock = dir.lock()?;
-
-    match inspect(dir).await? {
-        Daemon::Running(client, _) => {
+    match launch(dir, port).await? {
+        Launch::AlreadyRunning(client) => {
             println!(
                 "The goose daemon is already running (pid {}, port {}).",
                 client.state.pid, client.state.port
             );
-            if client.state.version != env!("CARGO_PKG_VERSION") {
-                println!(
-                    "It runs version {}; restart it with `goose daemon stop` and `goose daemon start` to use {}.",
-                    client.state.version,
-                    env!("CARGO_PKG_VERSION")
-                );
+            if let Some(notice) = client.version_notice() {
+                println!("{notice}");
             }
-            return Ok(());
         }
-        Daemon::Unresponsive(state) => bail!(unresponsive_message(&state)),
-        Daemon::Absent => {}
-    }
-
-    let secret = generate_serve_secret_key();
-    let mut child = spawn_server(dir, port, &secret)?;
-    let state = DaemonState {
-        pid: child.id(),
-        port,
-        secret,
-        version: env!("CARGO_PKG_VERSION").to_string(),
-    };
-
-    let started = match dir.save(&state) {
-        Ok(()) => wait_until_ready(state, &mut child).await,
-        Err(error) => Err(error),
-    };
-    if let Err(error) = started {
-        child.kill()?;
-        child.wait()?;
-        dir.remove()?;
-        let log = tail(&dir.log_path(), STARTUP_LOG_LINES)?;
-        bail!(
-            "{error:#}. End of {}:\n{}",
-            dir.log_path().display(),
-            sanitize(&log)
-        );
-    }
-    println!(
-        "The goose daemon is running (pid {}, port {port}).",
-        child.id()
-    );
-    Ok(())
-}
-
-/// `serve` turns TLS on from the configuration, which the plain HTTP client here cannot use.
-fn ensure_plain_http() -> Result<()> {
-    let config = Config::global();
-    if config.get_param::<bool>("GOOSE_TLS").unwrap_or(false)
-        || config.get_param::<String>("GOOSE_TLS_CERT_PATH").is_ok()
-        || config.get_param::<String>("GOOSE_TLS_KEY_PATH").is_ok()
-    {
-        bail!("The goose daemon only listens on this machine over plain HTTP, but TLS is configured. Unset GOOSE_TLS, GOOSE_TLS_CERT_PATH and GOOSE_TLS_KEY_PATH to start it.");
+        Launch::Started(client) => println!(
+            "The goose daemon is running (pid {}, port {}).",
+            client.state.pid, client.state.port
+        ),
     }
     Ok(())
-}
-
-fn spawn_server(dir: &StateDir, port: u16, secret: &str) -> Result<Child> {
-    let log = dir.create_log()?;
-    let mut command = std::process::Command::new(std::env::current_exe()?);
-    command
-        .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
-        .env(GOOSE_SERVER_SECRET_KEY_ENV, secret)
-        // The daemon outlives the directory it was started from.
-        .current_dir(&dir.0)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
-
-    command.spawn().context("cannot start the goose daemon")
-}
-
-async fn wait_until_ready(state: DaemonState, child: &mut Child) -> Result<()> {
-    let client = DaemonClient::new(state)?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            bail!("The goose daemon exited during startup ({status})");
-        }
-        if client.is_healthy().await && matches!(client.probe().await, Probe::Ours(_)) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            bail!(
-                "The goose daemon did not answer within {} seconds",
-                START_TIMEOUT.as_secs()
-            );
-        }
-        sleep(POLL_INTERVAL).await;
-    }
 }
 
 async fn stop(dir: &StateDir) -> Result<()> {
@@ -281,7 +168,7 @@ async fn stop(dir: &StateDir) -> Result<()> {
             println!("The goose daemon is not running.");
         }
         Daemon::Unresponsive(state) => bail!(unresponsive_message(&state)),
-        Daemon::Running(client, _) => {
+        Daemon::Running(client) => {
             let pid = client.state.pid;
             let accepted = client
                 .request(Method::POST, "/v1/shutdown")
@@ -334,14 +221,20 @@ async fn status(dir: &StateDir, json: bool) -> Result<()> {
                 "port": state.port,
                 "version": state.version,
             }),
-            Daemon::Running(client, sessions) => serde_json::json!({
-                "running": true,
-                "responding": true,
-                "pid": client.state.pid,
-                "port": client.state.port,
-                "version": client.state.version,
-                "sessions": sessions,
-            }),
+            Daemon::Running(client) => {
+                let mut status = serde_json::json!({
+                    "running": true,
+                    "responding": true,
+                    "pid": client.state.pid,
+                    "port": client.state.port,
+                    "version": client.state.version,
+                });
+                match client.sessions().await {
+                    Ok(sessions) => status["sessions"] = serde_json::to_value(sessions)?,
+                    Err(error) => status["sessions_error"] = format!("{error:#}").into(),
+                }
+                status
+            }
         };
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
@@ -350,11 +243,18 @@ async fn status(dir: &StateDir, json: bool) -> Result<()> {
     match daemon {
         Daemon::Absent => println!("The goose daemon is not running."),
         Daemon::Unresponsive(state) => println!("{}", unresponsive_message(&state)),
-        Daemon::Running(client, sessions) => {
+        Daemon::Running(client) => {
             let DaemonState {
                 pid, port, version, ..
             } = &client.state;
             println!("The goose daemon is running (pid {pid}, port {port}, version {version}).");
+            let sessions = match client.sessions().await {
+                Ok(sessions) => sessions,
+                Err(error) => {
+                    println!("Its sessions are not available: {error:#}");
+                    return Ok(());
+                }
+            };
             if sessions.is_empty() {
                 println!("No sessions.");
             }
@@ -386,8 +286,8 @@ fn logs(dir: &StateDir, lines: usize) -> Result<()> {
     Ok(())
 }
 
-async fn run(dir: StateDir, prompt: String, session: Option<String>, detach: bool) -> Result<()> {
-    let client = connect(&dir).await?;
+async fn run(dir: &StateDir, prompt: String, session: Option<String>, detach: bool) -> Result<()> {
+    let client = connect(dir).await?;
     let session_id = match session {
         Some(session_id) => session_id,
         None => {
@@ -395,9 +295,7 @@ async fn run(dir: StateDir, prompt: String, session: Option<String>, detach: boo
                 working_dir: std::env::current_dir()?,
                 name: None,
             };
-            let info: SessionInfo =
-                read_json(client.request(Method::POST, "/v1/sessions").json(&request)).await?;
-            info.id
+            client.create_session(&request).await?.id
         }
     };
     eprintln!("session: {session_id}");
@@ -411,12 +309,13 @@ async fn run(dir: StateDir, prompt: String, session: Option<String>, detach: boo
     }
 
     // Subscribed before the run exists, so that none of its events can be missed.
-    let events = client.events(&session_id, "").await?;
+    let mut source =
+        EventSource::connect(client.clone(), session_id.clone(), String::new()).await?;
     let accepted = client.command(&session_id, &start).await?;
     eprintln!("run: {}", accepted.run_id);
 
-    let mut follower = Follower::new(dir, session_id, String::new(), Some(accepted.run_id));
-    match follower.follow_until_interrupted(events).await? {
+    let mut follower = Follower::new(session_id, Some(accepted.run_id));
+    match follower.follow_until_interrupted(&mut source).await? {
         FollowEnd::Detached | FollowEnd::RunFinished(RunOutcome::Completed) => Ok(()),
         FollowEnd::RunFinished(RunOutcome::Cancelled) => bail!("The run was cancelled"),
         FollowEnd::RunFinished(RunOutcome::Failed { error }) => {
@@ -429,13 +328,13 @@ async fn run(dir: StateDir, prompt: String, session: Option<String>, detach: boo
     }
 }
 
-async fn attach(dir: StateDir, session_id: String, after: Option<EventId>) -> Result<()> {
-    let client = connect(&dir).await?;
+async fn attach(dir: &StateDir, session_id: String, after: Option<EventId>) -> Result<()> {
+    let client = connect(dir).await?;
     let last_id = after.map(|id| id.to_string()).unwrap_or_default();
-    let events = client.events(&session_id, &last_id).await?;
+    let mut source = EventSource::connect(client, session_id.clone(), last_id).await?;
     eprintln!("Attached; ctrl-c detaches and does not cancel the run.");
-    let mut follower = Follower::new(dir, session_id, last_id, None);
-    if let FollowEnd::DaemonGone = follower.follow_until_interrupted(events).await? {
+    let mut follower = Follower::new(session_id, None);
+    if let FollowEnd::DaemonGone = follower.follow_until_interrupted(&mut source).await? {
         eprintln!("The goose daemon has stopped.");
     }
     Ok(())
@@ -443,9 +342,7 @@ async fn attach(dir: StateDir, session_id: String, after: Option<EventId>) -> Re
 
 async fn cancel(dir: &StateDir, session_id: &str) -> Result<()> {
     let client = connect(dir).await?;
-    let path = session_path(session_id);
-    let info: SessionInfo = read_json(client.request(Method::GET, &path)).await?;
-    let Some(run_id) = info.active_run_id else {
+    let Some(run_id) = client.session(session_id).await?.active_run_id else {
         println!("Session {session_id} has no active run.");
         return Ok(());
     };
@@ -458,110 +355,11 @@ async fn cancel(dir: &StateDir, session_id: &str) -> Result<()> {
 
 async fn connect(dir: &StateDir) -> Result<DaemonClient> {
     match inspect(dir).await? {
-        Daemon::Running(client, _) => Ok(client),
+        Daemon::Running(client) => Ok(client),
         Daemon::Unresponsive(state) => bail!(unresponsive_message(&state)),
         Daemon::Absent => {
             bail!("The goose daemon is not running. Start it with `goose daemon start`.")
         }
-    }
-}
-
-fn unresponsive_message(state: &DaemonState) -> String {
-    format!(
-        "The goose daemon (pid {}, port {}) does not answer. It may still be starting; if it stays like this, check `goose daemon logs` and end the process yourself.",
-        state.pid, state.port
-    )
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct DaemonState {
-    pid: u32,
-    port: u16,
-    secret: String,
-    version: String,
-}
-
-struct StateDir(PathBuf);
-
-impl StateDir {
-    fn state_path(&self) -> PathBuf {
-        self.0.join("daemon.json")
-    }
-
-    fn log_path(&self) -> PathBuf {
-        self.0.join("daemon.log")
-    }
-
-    /// Serializes everything that starts or stops a daemon or removes its state. The OS
-    /// releases the lock when its holder dies.
-    fn lock(&self) -> Result<File> {
-        let path = self.0.join("daemon.lock");
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("cannot open {}", path.display()))?;
-        file.lock()
-            .with_context(|| format!("cannot lock {}", path.display()))?;
-        Ok(file)
-    }
-
-    fn load(&self) -> Result<Option<DaemonState>> {
-        let path = self.state_path();
-        let json = match std::fs::read(&path) {
-            Ok(json) => json,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot read {}", path.display()))
-            }
-        };
-        serde_json::from_slice(&json)
-            .map(Some)
-            .with_context(|| format!("{} is damaged", path.display()))
-    }
-
-    fn save(&self, state: &DaemonState) -> Result<()> {
-        // Temporary files are created with mode 0600, and the rename keeps it.
-        let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
-        serde_json::to_writer_pretty(&mut file, state)?;
-        file.persist(self.state_path())?;
-        Ok(())
-    }
-
-    fn remove(&self) -> Result<()> {
-        match std::fs::remove_file(self.state_path()) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
-    }
-
-    fn was_just_started(&self) -> bool {
-        std::fs::metadata(self.state_path())
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|modified| {
-                modified
-                    .elapsed()
-                    .is_ok_and(|elapsed| elapsed < START_TIMEOUT)
-            })
-    }
-
-    /// Starts a new log and keeps the previous daemon's as `daemon.log.old`.
-    fn create_log(&self) -> Result<File> {
-        let path = self.log_path();
-        if path.exists() {
-            std::fs::rename(&path, self.0.join("daemon.log.old"))?;
-        }
-        let mut options = File::options();
-        options.append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options
-            .open(&path)
-            .with_context(|| format!("cannot create {}", path.display()))
     }
 }
 
@@ -582,20 +380,6 @@ fn tail(path: &Path, lines: usize) -> Result<String> {
     let text = String::from_utf8_lossy(&bytes);
     let all: Vec<&str> = text.lines().collect();
     Ok(all[all.len().saturating_sub(lines)..].join("\n"))
-}
-
-#[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists and may be signalled.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
-#[cfg(windows)]
-fn process_is_alive(pid: u32) -> bool {
-    std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\"")))
 }
 
 #[cfg(unix)]
@@ -621,217 +405,6 @@ fn kill_process(pid: u32) -> Result<()> {
     Ok(())
 }
 
-enum Daemon {
-    Running(DaemonClient, Vec<SessionInfo>),
-    /// The process exists, but nothing proves or disproves that it is the daemon.
-    Unresponsive(DaemonState),
-    Absent,
-}
-
-async fn inspect(dir: &StateDir) -> Result<Daemon> {
-    let Some(state) = dir.load()? else {
-        return Ok(Daemon::Absent);
-    };
-    if !process_is_alive(state.pid) {
-        return Ok(Daemon::Absent);
-    }
-    let client = DaemonClient::new(state)?;
-    Ok(match client.probe().await {
-        Probe::Ours(sessions) => Daemon::Running(client, sessions),
-        Probe::NoAnswer => Daemon::Unresponsive(client.state),
-        // A daemon that is still loading does not listen yet.
-        Probe::NotOurs if dir.was_just_started() => Daemon::Unresponsive(client.state),
-        Probe::NotOurs => Daemon::Absent,
-    })
-}
-
-enum Probe {
-    Ours(Vec<SessionInfo>),
-    NotOurs,
-    NoAnswer,
-}
-
-struct DaemonClient {
-    http: reqwest::Client,
-    state: DaemonState,
-}
-
-impl DaemonClient {
-    fn new(state: DaemonState) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(PROBE_TIMEOUT)
-            .build()?;
-        Ok(Self { http, state })
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.state.port)
-    }
-
-    fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        self.http
-            .request(method, self.url(path))
-            .header("X-Secret-Key", &self.state.secret)
-    }
-
-    async fn is_healthy(&self) -> bool {
-        self.http
-            .get(self.url("/health"))
-            .timeout(PROBE_TIMEOUT)
-            .send()
-            .await
-            .is_ok_and(|response| response.status().is_success())
-    }
-
-    async fn probe(&self) -> Probe {
-        // A server that does not check the secret would accept ours too.
-        let anonymous = self
-            .http
-            .get(self.url("/v1/sessions"))
-            .timeout(PROBE_TIMEOUT)
-            .send()
-            .await;
-        match anonymous {
-            Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {}
-            Ok(_) => return Probe::NotOurs,
-            Err(error) if error.is_connect() && !error.is_timeout() => return Probe::NotOurs,
-            Err(_) => return Probe::NoAnswer,
-        }
-
-        let request = self
-            .request(Method::GET, "/v1/sessions")
-            .timeout(PROBE_TIMEOUT);
-        match request.send().await {
-            Ok(response) if response.status() == StatusCode::UNAUTHORIZED => Probe::NotOurs,
-            Ok(response) if response.status().is_success() => match response.json().await {
-                Ok(sessions) => Probe::Ours(sessions),
-                Err(_) => Probe::NoAnswer,
-            },
-            _ => Probe::NoAnswer,
-        }
-    }
-
-    async fn command(&self, session_id: &str, command: &Command) -> Result<CommandAccepted> {
-        let path = format!("{}/commands", session_path(session_id));
-        read_json(self.request(Method::POST, &path).json(command)).await
-    }
-
-    /// `None` when the daemon cannot be reached or is shutting down; an error when it refuses.
-    async fn events(&self, session_id: &str, last_id: &str) -> Result<Option<Response>> {
-        let path = format!("{}/events", session_path(session_id));
-        let mut request = self
-            .request(Method::GET, &path)
-            .header("Accept", "text/event-stream");
-        if !last_id.is_empty() {
-            request = request.header("Last-Event-ID", last_id);
-        }
-        match request.send().await {
-            Ok(response) if response.status() == StatusCode::CONFLICT => Ok(None),
-            Ok(response) => check_status(response).await.map(Some),
-            Err(_) => Ok(None),
-        }
-    }
-}
-
-fn session_path(session_id: &str) -> String {
-    format!("/v1/sessions/{}", urlencoding::encode(session_id))
-}
-
-async fn read_json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-    let response = request.send().await.context("cannot reach the daemon")?;
-    Ok(check_status(response).await?.json().await?)
-}
-
-async fn check_status(response: Response) -> Result<Response> {
-    #[derive(Deserialize)]
-    struct ErrorBody {
-        error: String,
-    }
-
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    match response.json::<ErrorBody>().await {
-        Ok(body) => bail!("{}", sanitize(&body.error)),
-        Err(_) => bail!("the daemon answered {status}"),
-    }
-}
-
-#[derive(Debug, PartialEq)]
-struct SseEvent {
-    /// Position to resume from after this event; empty when the server sent none.
-    id: String,
-    data: String,
-}
-
-/// Incremental parser for `text/event-stream`. The event name is not kept: the daemon repeats
-/// it as `type` in the data.
-struct SseParser {
-    line: Vec<u8>,
-    after_cr: bool,
-    at_start: bool,
-    id: String,
-    data: String,
-}
-
-impl SseParser {
-    fn new(last_id: String) -> Self {
-        Self {
-            line: Vec::new(),
-            after_cr: false,
-            at_start: true,
-            id: last_id,
-            data: String::new(),
-        }
-    }
-
-    fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        let mut events = Vec::new();
-        for &byte in chunk {
-            let after_cr = std::mem::replace(&mut self.after_cr, byte == b'\r');
-            match byte {
-                b'\n' if after_cr => {}
-                b'\n' | b'\r' => events.extend(self.end_line()),
-                _ => self.line.push(byte),
-            }
-        }
-        events
-    }
-
-    fn end_line(&mut self) -> Option<SseEvent> {
-        let bytes = std::mem::take(&mut self.line);
-        let text = String::from_utf8_lossy(&bytes);
-        let mut line = text.as_ref();
-        if std::mem::replace(&mut self.at_start, false) {
-            line = line.strip_prefix('\u{feff}').unwrap_or(line);
-        }
-
-        if line.is_empty() {
-            let mut data = std::mem::take(&mut self.data);
-            // Every data line added a newline; the last one is not part of the data.
-            data.pop()?;
-            return Some(SseEvent {
-                id: self.id.clone(),
-                data,
-            });
-        }
-
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        let value = value.strip_prefix(' ').unwrap_or(value);
-        match field {
-            "data" => {
-                self.data.push_str(value);
-                self.data.push('\n');
-            }
-            "id" if !value.contains('\0') => self.id = value.to_string(),
-            _ => {}
-        }
-        None
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum FollowEnd {
     RunFinished(RunOutcome),
@@ -842,9 +415,7 @@ enum FollowEnd {
 }
 
 struct Follower<W> {
-    dir: StateDir,
     session_id: String,
-    last_id: String,
     /// The only run to show, and the end of following; every run when `None`.
     run_id: Option<String>,
     run_seen: bool,
@@ -856,12 +427,10 @@ struct Follower<W> {
 }
 
 impl Follower<io::Stdout> {
-    fn new(dir: StateDir, session_id: String, last_id: String, run_id: Option<String>) -> Self {
+    fn new(session_id: String, run_id: Option<String>) -> Self {
         Self {
             renderer: Renderer::new(io::stdout(), session_id.clone()),
-            dir,
             session_id,
-            last_id,
             run_id,
             run_seen: false,
             reconnected: false,
@@ -871,9 +440,9 @@ impl Follower<io::Stdout> {
 }
 
 impl<W: Write> Follower<W> {
-    async fn follow_until_interrupted(&mut self, events: Option<Response>) -> Result<FollowEnd> {
+    async fn follow_until_interrupted(&mut self, source: &mut EventSource) -> Result<FollowEnd> {
         let end = tokio::select! {
-            end = self.follow(events) => Some(end),
+            end = self.follow(source) => Some(end),
             signal = tokio::signal::ctrl_c() => {
                 signal?;
                 None
@@ -885,10 +454,10 @@ impl<W: Write> Follower<W> {
         }
 
         let session = quote(&self.session_id);
-        let after = if self.last_id.is_empty() {
+        let after = if source.last_id().is_empty() {
             String::new()
         } else {
-            format!(" --after {}", self.last_id)
+            format!(" --after {}", source.last_id())
         };
         eprintln!("Detached. An active run continues in the daemon.");
         eprintln!("  reattach: goose daemon attach {session}{after}");
@@ -896,45 +465,28 @@ impl<W: Write> Follower<W> {
         Ok(FollowEnd::Detached)
     }
 
-    async fn follow(&mut self, mut events: Option<Response>) -> Result<FollowEnd> {
-        let mut delay = MIN_RECONNECT_DELAY;
+    async fn follow(&mut self, source: &mut EventSource) -> Result<FollowEnd> {
         loop {
-            if let Some(mut response) = events.take() {
-                let mut parser = SseParser::new(self.last_id.clone());
-                loop {
-                    let chunk = match self.outcome_deadline {
-                        Some(deadline) => match timeout_at(deadline, response.chunk()).await {
-                            Ok(chunk) => chunk,
-                            Err(_) => return Ok(FollowEnd::RunLost),
-                        },
-                        None => response.chunk().await,
-                    };
-                    let Ok(Some(chunk)) = chunk else { break };
-                    for SseEvent { id, data } in parser.push(&chunk) {
-                        delay = MIN_RECONNECT_DELAY;
-                        let event: Event =
-                            serde_json::from_str(&data).context("invalid event from the daemon")?;
-                        let end = self.handle(&event)?;
-                        self.last_id = id;
-                        if let Some(end) = end {
-                            return Ok(end);
-                        }
+            let received = match self.outcome_deadline {
+                Some(deadline) => match timeout_at(deadline, source.next()).await {
+                    Ok(received) => received,
+                    Err(_) => return Ok(FollowEnd::RunLost),
+                },
+                None => source.next().await,
+            };
+            match received? {
+                Received::Event(event) => {
+                    if let Some(end) = self.handle(&event)? {
+                        return Ok(end);
                     }
                 }
-                self.renderer
-                    .notice("connection to the daemon lost, reconnecting")?;
-            }
-            self.reconnected = true;
-
-            sleep(delay).await;
-            delay = (delay * 2).min(MAX_RECONNECT_DELAY);
-            // Read again each time: a restarted daemon has another port and secret.
-            match inspect(&self.dir).await? {
-                Daemon::Running(client, _) => {
-                    events = client.events(&self.session_id, &self.last_id).await?;
+                Received::Disconnected => {
+                    self.outcome_deadline = None;
+                    self.renderer
+                        .notice("connection to the daemon lost, reconnecting")?;
                 }
-                Daemon::Unresponsive(_) => {}
-                Daemon::Absent => return Ok(FollowEnd::DaemonGone),
+                Received::Reconnected => self.reconnected = true,
+                Received::DaemonGone => return Ok(FollowEnd::DaemonGone),
             }
         }
     }
@@ -1180,7 +732,7 @@ fn sanitize_line(text: &str) -> String {
 }
 
 /// Ids can come from a model provider, and the user pastes them into a shell.
-fn quote(argument: &str) -> String {
+pub(crate) fn quote(argument: &str) -> String {
     let argument = sanitize_line(argument);
     shlex::try_quote(&argument)
         .map(Cow::into_owned)
@@ -1191,178 +743,20 @@ fn quote(argument: &str) -> String {
 mod tests {
     use super::*;
 
-    fn parse(chunks: &[&[u8]]) -> Vec<SseEvent> {
-        let mut parser = SseParser::new(String::new());
-        chunks.iter().flat_map(|chunk| parser.push(chunk)).collect()
-    }
-
-    fn sse(id: &str, data: &str) -> SseEvent {
-        SseEvent {
-            id: id.to_string(),
-            data: data.to_string(),
-        }
-    }
-
-    #[test]
-    fn sse_events_do_not_depend_on_chunk_boundaries() {
-        let stream = "\u{feff}id: 7-1\r\nevent: message\r\ndata: grüße 🪿\r\n\r\n: ping\n\nid:7-2\ndata:a\ndata: b\n\n";
-        let expected = [sse("7-1", "grüße 🪿"), sse("7-2", "a\nb")];
-
-        assert_eq!(parse(&[stream.as_bytes()]), expected);
-        for size in 1..8 {
-            let chunks: Vec<&[u8]> = stream.as_bytes().chunks(size).collect();
-            assert_eq!(parse(&chunks), expected, "chunks of {size} bytes");
-        }
-    }
-
-    #[test]
-    fn sse_line_endings_and_empty_data() {
-        assert_eq!(
-            parse(&[b"data: a\r\rdata: b\n\n"]),
-            [sse("", "a"), sse("", "b")]
-        );
-        assert_eq!(parse(&[b"data\n\n"]), [sse("", "")]);
-        assert_eq!(parse(&[b"data:  two spaces\n\n"]), [sse("", " two spaces")]);
-        assert!(parse(&[b"event: message\n\n: comment\n\n"]).is_empty());
-        assert!(parse(&[b"data: unfinished\n"]).is_empty());
-    }
-
-    #[test]
-    fn sse_id_persists_until_it_is_replaced() {
-        let mut parser = SseParser::new("1-4".to_string());
-        assert_eq!(parser.push(b"data: a\n\n"), [sse("1-4", "a")]);
-        assert_eq!(parser.push(b"id: 1-5\ndata: b\n\n"), [sse("1-5", "b")]);
-        assert_eq!(parser.push(b"id: x\0y\ndata: c\n\n"), [sse("1-5", "c")]);
-    }
-
-    fn state(pid: u32, port: u16) -> DaemonState {
-        DaemonState {
-            pid,
-            port,
-            secret: "secret".to_string(),
-            version: "1.2.3".to_string(),
-        }
-    }
-
-    fn state_dir() -> (tempfile::TempDir, StateDir) {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = StateDir(temp.path().to_path_buf());
-        (temp, dir)
-    }
-
-    fn age_state(dir: &StateDir) {
-        File::options()
-            .write(true)
-            .open(dir.state_path())
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - START_TIMEOUT * 2)
-            .unwrap();
-    }
-
-    #[test]
-    fn state_round_trips_and_is_private() {
-        let (_temp, dir) = state_dir();
-        assert!(dir.load().unwrap().is_none());
-
-        dir.save(&state(1, 2)).unwrap();
-        dir.save(&state(3, 4)).unwrap();
-        assert!(dir.load().unwrap() == Some(state(3, 4)));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.state_path())
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-
-        dir.remove().unwrap();
-        dir.remove().unwrap();
-        assert!(dir.load().unwrap().is_none());
-    }
-
-    async fn closed_port() -> u16 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn state_of_a_dead_process_is_stale_even_when_fresh() {
-        let (_temp, dir) = state_dir();
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        child.wait().unwrap();
-        dir.save(&state(child.id(), closed_port().await)).unwrap();
-        assert!(matches!(inspect(&dir).await.unwrap(), Daemon::Absent));
-    }
-
-    #[tokio::test]
-    async fn live_pid_that_does_not_listen_is_stale_after_the_start_timeout() {
-        let (_temp, dir) = state_dir();
-        dir.save(&state(std::process::id(), closed_port().await))
-            .unwrap();
-        assert!(matches!(
-            inspect(&dir).await.unwrap(),
-            Daemon::Unresponsive(_)
-        ));
-
-        age_state(&dir);
-        assert!(matches!(inspect(&dir).await.unwrap(), Daemon::Absent));
-    }
-
-    async fn serve_sessions(required_secret: Option<&'static str>) -> u16 {
-        use axum::http::HeaderMap;
-        use axum::response::IntoResponse;
-
-        let sessions = move |headers: HeaderMap| async move {
-            let given = headers
-                .get("X-Secret-Key")
-                .and_then(|value| value.to_str().ok());
-            if required_secret.is_some() && given != required_secret {
-                return StatusCode::UNAUTHORIZED.into_response();
-            }
-            axum::Json(Vec::<SessionInfo>::new()).into_response()
-        };
-        let router = axum::Router::new().route("/v1/sessions", axum::routing::get(sessions));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, router).await });
-        port
-    }
-
-    #[tokio::test]
-    async fn only_a_server_that_requires_our_secret_is_our_daemon() {
-        let (_temp, dir) = state_dir();
-        for (required_secret, is_ours) in [
-            (Some("secret"), true),
-            (Some("another secret"), false),
-            (None, false),
-        ] {
-            let port = serve_sessions(required_secret).await;
-            dir.save(&state(std::process::id(), port)).unwrap();
-            age_state(&dir);
-            let running = matches!(inspect(&dir).await.unwrap(), Daemon::Running(..));
-            assert_eq!(running, is_ours, "server requiring {required_secret:?}");
-        }
-    }
-
     #[test]
     fn tail_returns_the_last_lines_across_blocks() {
-        let (_temp, dir) = state_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("daemon.log");
         let long = "x".repeat(50_000);
-        std::fs::write(dir.log_path(), format!("first\n{long}\n{long}\nlast\n")).unwrap();
-        assert_eq!(tail(&dir.log_path(), 1).unwrap(), "last");
-        assert_eq!(tail(&dir.log_path(), 2).unwrap(), format!("{long}\nlast"));
-        assert_eq!(tail(&dir.log_path(), 9).unwrap().lines().count(), 4);
+        std::fs::write(&path, format!("first\n{long}\n{long}\nlast\n")).unwrap();
+        assert_eq!(tail(&path, 1).unwrap(), "last");
+        assert_eq!(tail(&path, 2).unwrap(), format!("{long}\nlast"));
+        assert_eq!(tail(&path, 9).unwrap().lines().count(), 4);
     }
 
     fn follower(run_id: Option<&str>) -> Follower<Vec<u8>> {
         Follower {
-            dir: StateDir(PathBuf::new()),
             session_id: "s1".to_string(),
-            last_id: String::new(),
             run_id: run_id.map(str::to_string),
             run_seen: false,
             reconnected: false,

@@ -2,8 +2,10 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use rmcp::model::ElicitationAction;
 use serde::{Deserialize, Serialize};
 
+use crate::config::GooseMode;
 use crate::conversation::message::Message;
 use crate::conversation::Conversation;
 use crate::permission::Permission;
@@ -120,14 +122,43 @@ pub enum Command {
         run_id: String,
     },
     /// Adds guidance to the running turn, read at the agent's next step.
+    ///
+    /// `message_id` is chosen by the client. The `Message` event with that id tells it that the
+    /// agent has read the text; without one when the run finishes, it was not read.
     Steer {
         run_id: String,
+        message_id: String,
         text: String,
     },
     Confirm {
         request_id: String,
         permission: Permission,
     },
+    /// Answers the form of an elicitation request.
+    Answer {
+        request_id: String,
+        action: ElicitationAction,
+        data: serde_json::Value,
+    },
+}
+
+/// What a client shows about a session besides its events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSettings {
+    pub provider: String,
+    pub model: String,
+    pub mode: GooseMode,
+    pub context_used: usize,
+    pub context_limit: usize,
+}
+
+/// Changes only what is set. Refused while the session has an active run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateSettings {
+    pub mode: Option<GooseMode>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

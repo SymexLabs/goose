@@ -4,9 +4,14 @@ mod composer;
 mod dialog;
 mod markdown;
 mod queue;
+#[cfg(feature = "acp-http")]
+mod remote;
 mod screen;
 mod text;
 mod transcript;
+
+#[cfg(feature = "acp-http")]
+pub use remote::run_remote;
 
 use anyhow::{bail, Result};
 use goose::config::Config;

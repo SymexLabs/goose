@@ -24,23 +24,25 @@ use goose::agents::{
 };
 use goose::config::paths::Paths;
 use goose::config::GooseMode;
-use goose::conversation::message::Message;
+use goose::conversation::message::{Message, ToolConfirmationRequest};
 use goose::permission::Permission;
 use goose::slash_commands::recipe_slash_command;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use strum::VariantNames;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-const TICK: Duration = Duration::from_millis(120);
+pub(super) const TICK: Duration = Duration::from_millis(120);
 /// Typing must pause this long before a permission dialog accepts keys.
-const TYPE_AHEAD_PAUSE: Duration = Duration::from_millis(500);
+pub(super) const TYPE_AHEAD_PAUSE: Duration = Duration::from_millis(500);
 const NOTICE_DURATION: Duration = Duration::from_secs(2);
 const SPINNER: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
 const EXIT_NOTICE: &str = "Press Ctrl+C again to exit";
+pub(super) const NOT_WHILE_WORKING: &str = "Not available while goose is working";
 
 const CLI_COMMANDS: [(&str, &str); 13] = [
     ("help", "Show commands and keyboard shortcuts"),
@@ -70,19 +72,37 @@ const SHORTCUTS: [(&str, &str); 9] = [
     ("Ctrl+C twice, Ctrl+D", "exit"),
 ];
 
-struct Status {
-    provider: String,
-    model: String,
-    mode: GooseMode,
-    context_used: usize,
-    context_limit: usize,
+pub(super) struct Status {
+    pub(super) provider: String,
+    pub(super) model: String,
+    pub(super) mode: GooseMode,
+    pub(super) context_used: usize,
+    pub(super) context_limit: usize,
 }
 
-struct Turn {
-    started: Instant,
+pub(super) struct Turn {
+    pub(super) started: Instant,
     verb: &'static str,
-    output_tokens: i64,
-    stopping: bool,
+    pub(super) output_tokens: i64,
+    pub(super) stopping: bool,
+}
+
+impl Turn {
+    pub(super) fn begin() -> Self {
+        Self {
+            started: Instant::now(),
+            verb: thinking::get_random_thinking_message(),
+            output_tokens: 0,
+            stopping: false,
+        }
+    }
+}
+
+/// What a key press meant while a permission dialog was open.
+pub(super) enum PermissionInput {
+    Pending,
+    Submit(String),
+    Answer(Permission),
 }
 
 enum Stop {
@@ -92,28 +112,30 @@ enum Stop {
     Failed(anyhow::Error),
 }
 
-struct App {
-    screen: Screen,
+pub(super) struct App {
+    pub(super) screen: Screen,
     /// Absent while suspended, so it cannot steal input from other prompts.
     events: Option<EventStream>,
-    composer: Composer,
-    transcript: Transcript,
-    agents: Agents,
-    queue: MessageQueue,
-    status: Status,
+    pub(super) composer: Composer,
+    pub(super) transcript: Transcript,
+    pub(super) agents: Agents,
+    pub(super) queue: MessageQueue,
+    pub(super) status: Status,
     notice: Option<(&'static str, Instant)>,
-    turn: Option<Turn>,
+    pub(super) turn: Option<Turn>,
     verbose: bool,
-    loading_extensions: bool,
+    /// Something going on in the background, shown in the footer.
+    pub(super) activity: Option<&'static str>,
 }
 
 impl App {
-    fn new(status: Status) -> Result<Self> {
-        let mut composer = Composer::new(
-            Paths::state_dir().join("history.txt"),
-            std::env::current_dir()?,
-        );
-        composer.set_commands(slash_commands());
+    pub(super) fn new(
+        status: Status,
+        working_dir: PathBuf,
+        commands: Vec<Command>,
+    ) -> Result<Self> {
+        let mut composer = Composer::new(Paths::state_dir().join("history.txt"), working_dir);
+        composer.set_commands(commands);
         Ok(Self {
             screen: Screen::enter()?,
             events: Some(EventStream::new()),
@@ -125,22 +147,22 @@ impl App {
             notice: None,
             turn: None,
             verbose: false,
-            loading_extensions: false,
+            activity: None,
         })
     }
 
-    fn suspend(&mut self) -> Result<()> {
+    pub(super) fn suspend(&mut self) -> Result<()> {
         self.events = None;
         Ok(self.screen.suspend()?)
     }
 
-    fn resume(&mut self) -> Result<()> {
+    pub(super) fn resume(&mut self) -> Result<()> {
         self.screen.resume()?;
         self.events = Some(EventStream::new());
         Ok(())
     }
 
-    async fn next_event(&mut self) -> Result<Event> {
+    pub(super) async fn next_event(&mut self) -> Result<Event> {
         let event = match &mut self.events {
             Some(events) => events.next().await,
             None => None,
@@ -148,31 +170,60 @@ impl App {
         Ok(event.ok_or_else(|| anyhow::anyhow!("Terminal input closed"))??)
     }
 
-    fn show_error(&mut self, error: &str) {
+    pub(super) fn show_error(&mut self, error: &str) {
         let lines = error_lines(error, self.screen.width());
         self.screen.commit(lines);
     }
 
-    fn show_notice(&mut self, notice: &str) {
+    pub(super) fn show_notice(&mut self, notice: &str) {
         let lines = notice_lines(notice, self.screen.width());
         self.screen.commit(lines);
     }
 
-    fn flash(&mut self, notice: &'static str) {
+    pub(super) fn show_worked_for(&mut self, elapsed: Duration) {
+        self.screen.commit(vec![
+            Line::default(),
+            Line::new(
+                format!("✻ Worked for {}", format_elapsed_time(elapsed)),
+                dim(),
+            ),
+        ]);
+    }
+
+    pub(super) fn flash(&mut self, notice: &'static str) {
         self.notice = Some((notice, Instant::now()));
     }
 
-    fn push_message(&mut self, message: &Message) {
+    pub(super) fn push_message(&mut self, message: &Message) {
         let lines = self.transcript.push(message, self.screen.width());
         self.screen.commit(lines);
     }
 
-    fn finish_transcript(&mut self) {
+    /// The model finished one response, while the turn may go on.
+    pub(super) fn end_response(&mut self, output_tokens: i64) {
+        let lines = self.transcript.end_response(self.screen.width());
+        self.screen.commit(lines);
+        if let Some(turn) = &mut self.turn {
+            turn.output_tokens += output_tokens;
+        }
+    }
+
+    pub(super) fn toggle_verbose(&mut self) {
+        self.verbose = !self.verbose;
+        self.transcript.set_verbose(self.verbose);
+        self.flash(if self.verbose {
+            "Full tool output on"
+        } else {
+            "Full tool output off"
+        });
+    }
+
+    pub(super) fn finish_transcript(&mut self) {
         let lines = self.transcript.finish(self.screen.width());
         self.screen.commit(lines);
     }
 
-    fn handle_event(&mut self, event: Event) -> ComposerAction {
+    pub(super) fn handle_event(&mut self, event: Event) -> ComposerAction {
         match event {
             Event::Resize(columns, rows) => self.screen.resize(columns, rows),
             Event::Paste(text) => self.composer.handle_paste(&text),
@@ -180,15 +231,7 @@ impl App {
                 let ctrl_c =
                     key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
                 match self.composer.handle_key(key) {
-                    ComposerAction::ToggleVerbose => {
-                        self.verbose = !self.verbose;
-                        self.transcript.set_verbose(self.verbose);
-                        self.flash(if self.verbose {
-                            "Full tool output on"
-                        } else {
-                            "Full tool output off"
-                        });
-                    }
+                    ComposerAction::ToggleVerbose => self.toggle_verbose(),
                     ComposerAction::Interrupt if ctrl_c && self.turn.is_none() => {
                         let armed = self.notice.is_some_and(|(notice, since)| {
                             notice == EXIT_NOTICE && since.elapsed() < NOTICE_DURATION
@@ -221,10 +264,7 @@ impl App {
         }
     }
 
-    /// The user may be typing a message when a tool needs approval, so keys go to the
-    /// composer until the message is sent, and so does all text they start later. Otherwise
-    /// an Enter meant for the message would approve the tool call.
-    async fn ask_permission(&mut self, dialog: &mut Dialog) -> Result<Option<usize>> {
+    async fn ask_permission(&mut self, dialog: &mut Dialog) -> Result<Permission> {
         let mut typing = true;
         loop {
             self.draw(Some(dialog))?;
@@ -235,23 +275,95 @@ impl App {
                     continue;
                 }
             };
-            typing = typing || starts_message(&event);
-            match event {
-                Event::Key(key) if !typing => match dialog.handle_key(key) {
-                    DialogOutcome::Pending => {}
-                    DialogOutcome::Selected(index) => return Ok(Some(index)),
-                    DialogOutcome::Cancelled => return Ok(None),
-                },
-                event => match self.handle_event(event) {
-                    ComposerAction::Submit(input) => self.queue.push(input),
-                    ComposerAction::Interrupt | ComposerAction::Exit => return Ok(None),
-                    _ => {}
-                },
+            match self.handle_permission_event(dialog, &mut typing, event) {
+                PermissionInput::Pending => {}
+                PermissionInput::Submit(input) => self.queue.push(input),
+                PermissionInput::Answer(permission) => return Ok(permission),
             }
         }
     }
 
-    fn draw(&mut self, dialog: Option<&Dialog>) -> Result<()> {
+    /// The user may be typing a message when a tool needs approval, so keys go to the
+    /// composer until the message is sent, and so does all text they start later. Otherwise
+    /// an Enter meant for the message would approve the tool call.
+    pub(super) fn handle_permission_event(
+        &mut self,
+        dialog: &mut Dialog,
+        typing: &mut bool,
+        event: Event,
+    ) -> PermissionInput {
+        *typing = *typing || starts_message(&event);
+        match event {
+            Event::Key(key) if !*typing => match dialog.handle_key(key) {
+                DialogOutcome::Pending => PermissionInput::Pending,
+                DialogOutcome::Selected(index) => PermissionInput::Answer(
+                    dialog.permission_at(index).unwrap_or(Permission::Cancel),
+                ),
+                DialogOutcome::Cancelled => PermissionInput::Answer(Permission::Cancel),
+            },
+            event => match self.handle_event(event) {
+                ComposerAction::Submit(input) => PermissionInput::Submit(input),
+                ComposerAction::Interrupt | ComposerAction::Exit => {
+                    PermissionInput::Answer(Permission::Cancel)
+                }
+                _ => PermissionInput::Pending,
+            },
+        }
+    }
+
+    /// Also tells the terminal that goose waits for the user.
+    pub(super) fn permission_dialog(&self, request: &ToolConfirmationRequest) -> Dialog {
+        program_status::report(
+            ProgramStatus::Blocked(BlockedKind::Permission),
+            Some(&request.tool_name),
+        );
+        output::emit_attention_bell();
+        Dialog::permission(request, self.agents.asking(&request.id))
+    }
+
+    pub(super) fn mode_dialog(&self) -> Dialog {
+        let items = GooseMode::VARIANTS
+            .iter()
+            .map(|name| {
+                let hint = GooseMode::from_str(name)
+                    .ok()
+                    .and_then(|mode| strum::EnumMessage::get_message(&mode))
+                    .unwrap_or_default();
+                (name.to_string(), hint.to_string())
+            })
+            .collect();
+        let current = self.status.mode.to_string();
+        let selected = GooseMode::VARIANTS
+            .iter()
+            .position(|name| *name == current)
+            .unwrap_or(0);
+        Dialog::select("Approval mode", items, selected)
+    }
+
+    pub(super) fn edit(
+        &mut self,
+        conversation: &[String],
+        prefill: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(command) = editor::resolve_editor_command() else {
+            self.show_error("No editor found. Set $VISUAL or $EDITOR in your shell.");
+            return Ok(None);
+        };
+        let conversation: Vec<&str> = conversation.iter().map(String::as_str).collect();
+        self.suspend()?;
+        let edited = editor::get_editor_input(&command, &conversation, prefill);
+        self.resume()?;
+        match edited {
+            Ok((text, true)) => Ok(Some(text)),
+            Ok((_, false)) => Ok(None),
+            Err(error) => {
+                self.show_error(&format!("Failed to open editor: {error}"));
+                Ok(None)
+            }
+        }
+    }
+
+    pub(super) fn draw(&mut self, dialog: Option<&Dialog>) -> Result<()> {
         let width = self.screen.width();
         let height = self.screen.height();
         let live_rows = if dialog.is_some() { 4 } else { height / 3 };
@@ -321,15 +433,11 @@ impl App {
         let used = (self.status.context_used * 100)
             .checked_div(self.status.context_limit)
             .unwrap_or(0);
-        let loading = if self.loading_extensions {
-            "loading extensions… · "
-        } else {
-            ""
-        };
-        let right = Line::new(
-            format!("{loading}{} · {used}% context", self.status.model),
-            dim(),
-        );
+        let mut right = Line::default();
+        if let Some(activity) = self.activity {
+            right.push(format!("{activity} · "), dim());
+        }
+        right.push(format!("{} · {used}% context", self.status.model), dim());
         let gap = width.saturating_sub(line.width() + right.width() + 2);
         if gap > 0 {
             line.push(" ".repeat(gap), plain());
@@ -338,17 +446,17 @@ impl App {
         line.truncate(width)
     }
 
-    fn needs_tick(&self) -> bool {
-        self.loading_extensions || self.notice.is_some()
+    pub(super) fn needs_tick(&self) -> bool {
+        self.activity.is_some() || self.notice.is_some()
     }
 
-    fn expire_notice(&mut self) {
+    pub(super) fn expire_notice(&mut self) {
         self.notice = self
             .notice
             .filter(|(_, since)| since.elapsed() < NOTICE_DURATION);
     }
 
-    fn restore_queue(&mut self) {
+    pub(super) fn restore_queue(&mut self) {
         let mut parts = self.queue.drain();
         if parts.is_empty() {
             return;
@@ -391,7 +499,7 @@ fn spinner_line(turn: &Turn) -> Line {
     Line::new(format!("{} {verb}…", SPINNER[frame]), accent()).span(detail, dim())
 }
 
-fn slash_commands() -> Vec<Command> {
+pub(super) fn slash_commands() -> Vec<Command> {
     let mut commands: Vec<Command> = CLI_COMMANDS
         .iter()
         .map(|(name, description)| Command {
@@ -417,8 +525,7 @@ fn slash_commands() -> Vec<Command> {
     commands
 }
 
-fn welcome_lines(status: &Status, width: usize) -> Vec<Line> {
-    let cwd = std::env::current_dir().unwrap_or_default();
+pub(super) fn welcome_lines(status: &Status, working_dir: &Path, width: usize) -> Vec<Line> {
     let rows = [
         Line::new("✻ ", accent()).span(
             format!("goose v{}", env!("CARGO_PKG_VERSION")),
@@ -426,7 +533,7 @@ fn welcome_lines(status: &Status, width: usize) -> Vec<Line> {
         ),
         Line::default(),
         Line::new(format!("{} · {}", status.model, status.provider), dim()),
-        Line::new(cwd.display().to_string(), dim()),
+        Line::new(working_dir.display().to_string(), dim()),
         Line::new("/help for commands and shortcuts", dim()),
     ];
     let available = width.saturating_sub(4);
@@ -449,9 +556,9 @@ fn welcome_lines(status: &Status, width: usize) -> Vec<Line> {
     lines
 }
 
-fn help_lines(width: usize) -> Vec<Line> {
+pub(super) fn help_lines(commands: &[Command], width: usize) -> Vec<Line> {
     let mut lines = vec![Line::default(), Line::new("Commands", plain().bold())];
-    lines.extend(slash_commands().iter().map(|command| {
+    lines.extend(commands.iter().map(|command| {
         Line::new(format!("  /{:<12}", command.name), accent())
             .span(format!(" {}", command.description), dim())
             .truncate(width)
@@ -466,9 +573,8 @@ fn help_lines(width: usize) -> Vec<Line> {
     lines
 }
 
-fn skill_lines(width: usize) -> Vec<Line> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let mut skills = goose::skills::list_installed_skills(Some(&cwd));
+pub(super) fn skill_lines(working_dir: &Path, width: usize) -> Vec<Line> {
+    let mut skills = goose::skills::list_installed_skills(Some(working_dir));
     if skills.is_empty() {
         return notice_lines("No skills available", width);
     }
@@ -483,7 +589,7 @@ fn skill_lines(width: usize) -> Vec<Line> {
     lines
 }
 
-fn next_mode(mode: GooseMode) -> GooseMode {
+pub(super) fn next_mode(mode: GooseMode) -> GooseMode {
     match mode {
         GooseMode::Auto => GooseMode::SmartApprove,
         GooseMode::SmartApprove => GooseMode::Approve,
@@ -493,9 +599,17 @@ fn next_mode(mode: GooseMode) -> GooseMode {
 
 impl CliSession {
     pub(in crate::session) async fn run_tui(&mut self, prompt: Option<String>) -> Result<()> {
-        let mut app = App::new(self.tui_status().await?)?;
-        app.loading_extensions = self.extension_loading.is_some();
-        let welcome = welcome_lines(&app.status, app.screen.width());
+        let working_dir = std::env::current_dir()?;
+        let mut app = App::new(
+            self.tui_status().await?,
+            working_dir.clone(),
+            slash_commands(),
+        )?;
+        app.activity = self
+            .extension_loading
+            .is_some()
+            .then_some("loading extensions…");
+        let welcome = welcome_lines(&app.status, &working_dir, app.screen.width());
         app.screen.commit(welcome);
         for message in self.messages.iter() {
             app.push_message(message);
@@ -597,28 +711,12 @@ impl CliSession {
         app.suspend()?;
         let loaded = self.ensure_extensions_loaded(true).await;
         app.resume()?;
-        app.loading_extensions = false;
+        app.activity = None;
         loaded
     }
 
     fn tui_edit(&self, app: &mut App, prefill: Option<&str>) -> Result<Option<String>> {
-        let Some(command) = editor::resolve_editor_command() else {
-            app.show_error("No editor found. Set $VISUAL or $EDITOR in your shell.");
-            return Ok(None);
-        };
-        let conversation = self.conversation_strings();
-        let conversation: Vec<&str> = conversation.iter().map(String::as_str).collect();
-        app.suspend()?;
-        let edited = editor::get_editor_input(&command, &conversation, prefill);
-        app.resume()?;
-        match edited {
-            Ok((text, true)) => Ok(Some(text)),
-            Ok((_, false)) => Ok(None),
-            Err(error) => {
-                app.show_error(&format!("Failed to open editor: {error}"));
-                Ok(None)
-            }
-        }
+        app.edit(&self.conversation_strings(), prefill)
     }
 
     async fn tui_submit(&mut self, app: &mut App, input: String) -> Result<ControlFlow<()>> {
@@ -629,7 +727,7 @@ impl CliSession {
         let trimmed = input.trim();
         let command = match trimmed {
             "/help" | "/?" => {
-                let lines = help_lines(app.screen.width());
+                let lines = help_lines(&slash_commands(), app.screen.width());
                 app.screen.commit(lines);
                 return Ok(ControlFlow::Continue(()));
             }
@@ -668,7 +766,8 @@ impl CliSession {
                 self.tui_turn(app).await?;
             }
             Some(InputResult::ListSkills) => {
-                let lines = skill_lines(app.screen.width());
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let lines = skill_lines(&cwd, app.screen.width());
                 app.screen.commit(lines);
             }
             Some(InputResult::Compact) => self.tui_compact(app).await?,
@@ -695,22 +794,7 @@ impl CliSession {
     }
 
     async fn tui_pick_mode(&self, app: &mut App) -> Result<Option<String>> {
-        let items = GooseMode::VARIANTS
-            .iter()
-            .map(|name| {
-                let hint = GooseMode::from_str(name)
-                    .ok()
-                    .and_then(|mode| strum::EnumMessage::get_message(&mode))
-                    .unwrap_or_default();
-                (name.to_string(), hint.to_string())
-            })
-            .collect();
-        let current = app.status.mode.to_string();
-        let selected = GooseMode::VARIANTS
-            .iter()
-            .position(|name| *name == current)
-            .unwrap_or(0);
-        let mut dialog = Dialog::select("Approval mode", items, selected);
+        let mut dialog = app.mode_dialog();
         Ok(app
             .ask(&mut dialog)
             .await?
@@ -869,12 +953,7 @@ impl CliSession {
 
         program_status::report(ProgramStatus::Working, None);
         output::run_status_hook("thinking");
-        app.turn = Some(Turn {
-            started: Instant::now(),
-            verb: thinking::get_random_thinking_message(),
-            output_tokens: 0,
-            stopping: false,
-        });
+        app.turn = Some(Turn::begin());
 
         let mut stream = Box::pin(
             futures::stream::once(services.reply(
@@ -924,7 +1003,7 @@ impl CliSession {
                             cancel.cancel();
                         }
                         ComposerAction::CycleMode | ComposerAction::OpenEditor => {
-                            app.flash("Not available while goose is working");
+                            app.flash(NOT_WHILE_WORKING);
                         }
                         ComposerAction::None | ComposerAction::ToggleVerbose => {}
                     }
@@ -955,18 +1034,8 @@ impl CliSession {
                         if stop.is_some() {
                             continue;
                         }
-                        program_status::report(
-                            ProgramStatus::Blocked(BlockedKind::Permission),
-                            Some(&request.tool_name),
-                        );
-                        output::emit_attention_bell();
-                        let mut dialog =
-                            Dialog::permission(&request, app.agents.asking(&request.id));
-                        let permission = app
-                            .ask_permission(&mut dialog)
-                            .await?
-                            .and_then(|index| dialog.permission_at(index))
-                            .unwrap_or(Permission::Cancel);
+                        let mut dialog = app.permission_dialog(&request);
+                        let permission = app.ask_permission(&mut dialog).await?;
                         app.agents.answered(&request.id);
                         program_status::report(ProgramStatus::Working, None);
                         let cancelled = permission == Permission::Cancel;
@@ -1031,11 +1100,7 @@ impl CliSession {
                     }
                 }
                 Some(Ok(AgentEvent::Usage(usage))) => {
-                    let lines = app.transcript.end_response(app.screen.width());
-                    app.screen.commit(lines);
-                    if let Some(turn) = &mut app.turn {
-                        turn.output_tokens += usage.usage.output_tokens.unwrap_or(0);
-                    }
+                    app.end_response(usage.usage.output_tokens.unwrap_or(0));
                 }
                 Some(Ok(AgentEvent::MessageUsage { .. })) => {}
                 Some(Ok(AgentEvent::McpNotification((request_id, notification)))) => {
@@ -1064,13 +1129,7 @@ impl CliSession {
         match stop {
             None => {
                 if let Some(elapsed) = elapsed {
-                    app.screen.commit(vec![
-                        Line::default(),
-                        Line::new(
-                            format!("✻ Worked for {}", format_elapsed_time(elapsed)),
-                            dim(),
-                        ),
-                    ]);
+                    app.show_worked_for(elapsed);
                 }
             }
             Some(Stop::Interrupted) => {
@@ -1119,7 +1178,7 @@ mod tests {
             context_used: 0,
             context_limit: 0,
         };
-        for line in welcome_lines(&status, 24) {
+        for line in welcome_lines(&status, Path::new("/home/user/project"), 24) {
             assert_eq!(line.width(), 24, "{}", line.text());
         }
     }

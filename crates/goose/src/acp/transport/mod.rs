@@ -2,12 +2,13 @@ pub mod auth;
 #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
 pub mod tls;
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderName, HeaderValue, Method, StatusCode},
+    http::{header, uri::Authority, HeaderName, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::Response,
     routing::{get, post},
@@ -227,12 +228,38 @@ async fn enforce_origin(
     Ok(next.run(request).await)
 }
 
+/// A page can rebind its own host name to this machine. Its requests are then same-origin and
+/// its GETs have no `Origin`, so without a token only the name in `Host` gives it away.
+async fn enforce_local_host(request: Request, next: Next) -> Result<Response, StatusCode> {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|host| Authority::try_from(host.as_bytes()).ok());
+    // HTTP/2 has the name in the URI instead.
+    let allowed = host
+        .as_ref()
+        .or(request.uri().authority())
+        .is_some_and(|authority| {
+            let host = authority.host();
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_ok()
+        });
+    if !allowed {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(request).await)
+}
+
 fn daemon_cors_layer(policy: AcpOriginPolicy) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, _request_parts| {
             policy.origin_allowed(origin)
         }))
-        .allow_methods([Method::GET, Method::POST])
+        .allow_methods([Method::GET, Method::POST, Method::PATCH])
         .allow_headers([
             header::CONTENT_TYPE,
             header::ACCEPT,
@@ -259,12 +286,13 @@ fn create_daemon_router(
             policy.clone(),
             enforce_origin,
         ));
-    if let Some(secret_key) = secret_key {
-        routes = routes.layer(axum::middleware::from_fn_with_state(
+    routes = match secret_key {
+        Some(secret_key) => routes.layer(axum::middleware::from_fn_with_state(
             secret_key,
             auth::check_acp_token,
-        ));
-    }
+        )),
+        None => routes.layer(axum::middleware::from_fn(enforce_local_host)),
+    };
     routes.layer(daemon_cors_layer(policy))
 }
 

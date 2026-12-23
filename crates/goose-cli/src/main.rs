@@ -35,6 +35,9 @@ async fn run() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "acp-http")]
+    goose_cli::cli::take_server_secret();
+
     #[cfg(windows)]
     enable_windows_vt_processing();
 

@@ -149,6 +149,13 @@ fn progress(message: &Message) -> Option<Update> {
     Update::deserialize(notification.data.as_ref()?.get("subagent")?).ok()
 }
 
+/// The id of the subagent that sent a progress notice, and the request it waits for.
+#[cfg(feature = "acp-http")]
+pub fn waiting(message: &Message) -> Option<(String, Option<String>)> {
+    let update = progress(message)?;
+    Some((update.id, update.request_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

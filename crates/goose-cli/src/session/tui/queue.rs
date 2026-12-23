@@ -11,6 +11,8 @@ struct Queued {
 /// Messages the user submitted that goose has not read yet.
 #[derive(Default)]
 pub struct MessageQueue {
+    /// Under way to the daemon as the prompt of a run that has not begun yet.
+    starting: Option<String>,
     entries: VecDeque<Queued>,
 }
 
@@ -27,7 +29,8 @@ impl MessageQueue {
     }
 
     pub fn texts(&self) -> impl Iterator<Item = &str> {
-        self.entries.iter().map(|entry| entry.text.as_str())
+        let entries = self.entries.iter().map(|entry| &entry.text);
+        self.starting.iter().chain(entries).map(String::as_str)
     }
 
     pub fn drain(&mut self) -> Vec<String> {
@@ -57,6 +60,35 @@ impl MessageQueue {
         for entry in &mut self.entries {
             entry.steer_id = None;
         }
+    }
+}
+
+#[cfg(feature = "acp-http")]
+impl MessageQueue {
+    pub fn start(&mut self, text: String) {
+        self.starting = Some(text);
+    }
+
+    pub fn started(&mut self) {
+        self.starting = None;
+    }
+
+    /// Makes the text an ordinary queued message, still ahead of what was submitted later.
+    pub fn start_refused(&mut self) {
+        if let Some(text) = self.starting.take() {
+            self.entries.push_front(Queued {
+                text,
+                steer_id: None,
+            });
+        }
+    }
+
+    /// What the running turn was not given either.
+    pub fn unsent(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.steer_id.is_none())
+            .map(|entry| entry.text.as_str())
     }
 }
 
@@ -99,6 +131,34 @@ mod tests {
         let again = steer_all(&mut queue);
         assert_eq!(texts(&again), ["two"]);
         assert_ne!(again[0].id, steered[1].id);
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[test]
+    fn a_refused_start_becomes_the_first_steer_of_the_other_run() {
+        let mut queue = queue(&["first", "second"]);
+        let text = queue.pop_front().unwrap();
+        queue.start(text);
+        assert_eq!(queue.texts().collect::<Vec<_>>(), ["first", "second"]);
+
+        queue.start_refused();
+        assert_eq!(texts(&steer_all(&mut queue)), ["first", "second"]);
+
+        queue.end_turn();
+        assert_eq!(queue.pop_front().as_deref(), Some("first"));
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[test]
+    fn a_start_under_way_is_neither_steered_nor_restored() {
+        let mut queue = queue(&["later"]);
+        queue.start("now".to_string());
+        assert_eq!(texts(&steer_all(&mut queue)), ["later"]);
+        assert_eq!(queue.drain(), ["later"]);
+        assert_eq!(queue.texts().collect::<Vec<_>>(), ["now"]);
+
+        queue.started();
+        assert_eq!(queue.texts().count(), 0);
     }
 
     #[test]

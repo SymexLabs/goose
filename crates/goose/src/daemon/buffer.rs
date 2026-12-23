@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use tracing::warn;
 
 use super::protocol::{Event, EventId, RunOutcome, SessionEvent};
+use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::Conversation;
 
 const MAX_EVENTS: usize = 10_000;
@@ -33,7 +34,32 @@ struct State {
     bytes: usize,
     last_seq: u64,
     active_run_id: Option<String>,
+    /// Requests nobody answered yet. The conversation has no copy of a subagent's approval
+    /// request or of a form, and `entries` may drop it long before it is answered.
+    unanswered: Vec<Unanswered>,
+    /// `last_seq` after the latest `invalidate`.
+    invalidated_at: u64,
     closed: bool,
+}
+
+struct Unanswered {
+    requests: Vec<Request>,
+    event: Arc<Event>,
+}
+
+/// Something a message asks the user.
+#[derive(Debug, Clone)]
+pub(super) struct Request {
+    pub(super) id: String,
+    pub(super) kind: RequestKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestKind {
+    /// Its id is that of the tool call, so the tool's response settles it.
+    Approval,
+    SubagentApproval,
+    Form,
 }
 
 struct Entry {
@@ -52,6 +78,15 @@ impl State {
     /// The oldest position a subscriber can continue from.
     fn resumable_from(&self) -> u64 {
         self.last_seq - self.entries.len() as u64
+    }
+
+    fn settle(&mut self, request_id: &str) {
+        self.unanswered.retain_mut(|unanswered| {
+            unanswered
+                .requests
+                .retain(|request| request.id != request_id);
+            !unanswered.requests.is_empty()
+        });
     }
 }
 
@@ -81,6 +116,8 @@ impl EventBuffer {
                 bytes: 0,
                 last_seq,
                 active_run_id: None,
+                unanswered: Vec::new(),
+                invalidated_at: 0,
                 closed: false,
             }),
             changed: watch::channel(()).0,
@@ -88,32 +125,77 @@ impl EventBuffer {
     }
 
     pub(super) fn append(&self, event: Event) {
-        self.append_after(event, || ());
+        self.append_after(event, Vec::new(), || ());
+    }
+
+    /// Appends a message and keeps it for every `Reset` until its `requests` are settled.
+    pub(super) fn append_message(&self, message: Message, requests: Vec<Request>) {
+        self.append_after(Event::Message { message }, requests, || ());
     }
 
     /// Appends `RunFinished` after `release` freed the session. Both happen under the
     /// buffer's lock: a client that sees the event can start the next run, and that run's
     /// `RunStarted` cannot get in front of it.
     pub(super) fn finish_run(&self, run_id: String, outcome: RunOutcome, release: impl FnOnce()) {
-        self.append_after(Event::RunFinished { run_id, outcome }, release);
+        self.append_after(Event::RunFinished { run_id, outcome }, Vec::new(), release);
     }
 
-    fn append_after(&self, event: Event, before: impl FnOnce()) {
+    /// The request was answered, or can no longer be.
+    pub(super) fn settle(&self, request_id: &str) {
+        self.state().settle(request_id);
+    }
+
+    pub(super) fn unanswered(&self) -> Vec<Request> {
+        self.state()
+            .unanswered
+            .iter()
+            .flat_map(|unanswered| unanswered.requests.iter().cloned())
+            .collect()
+    }
+
+    /// The conversation changed without the buffer being told how, so every subscriber gets
+    /// a new `Reset`.
+    pub(super) fn invalidate(&self) {
+        {
+            let mut state = self.state();
+            state.entries.clear();
+            state.bytes = 0;
+            state.last_seq += 1;
+            state.invalidated_at = state.last_seq;
+        }
+        self.changed.send_replace(());
+    }
+
+    fn append_after(&self, event: Event, requests: Vec<Request>, before: impl FnOnce()) {
         let bytes = json_len(&event);
         {
             let mut state = self.state();
             before();
             match &event {
                 Event::RunStarted { run_id, .. } => state.active_run_id = Some(run_id.clone()),
-                Event::RunFinished { .. } => state.active_run_id = None,
+                Event::RunFinished { .. } => {
+                    state.active_run_id = None;
+                    state.unanswered.clear();
+                }
+                Event::Message { message } => {
+                    for content in &message.content {
+                        if let MessageContent::ToolResponse(response) = content {
+                            state.settle(&response.id);
+                        }
+                    }
+                }
                 _ => {}
+            }
+            let event = Arc::new(event);
+            if !requests.is_empty() {
+                state.unanswered.push(Unanswered {
+                    requests,
+                    event: Arc::clone(&event),
+                });
             }
             state.last_seq += 1;
             state.bytes += bytes;
-            state.entries.push_back(Entry {
-                event: Arc::new(event),
-                bytes,
-            });
+            state.entries.push_back(Entry { event, bytes });
             // The newest event stays even if it alone is too big, or subscribers that are
             // up to date would never receive it.
             while state.entries.len() > 1
@@ -172,7 +254,9 @@ impl EventBuffer {
                                 break;
                             }
                         };
-                        let (seq, events) = buffer.reset(conversation, before_load);
+                        let Some((seq, events)) = buffer.reset(conversation, before_load) else {
+                            continue;
+                        };
                         position = Some(seq);
                         for event in events {
                             yield event;
@@ -207,10 +291,21 @@ impl EventBuffer {
     /// output is saved but not yet appended here by the time the load returns, or when a
     /// client later resumes from the middle of a message it got in a `Reset`.
     ///
+    /// Requests that are still unanswered and in none of these come last.
+    ///
     /// Only the last of these events has a real position; a client that disconnects before
     /// it has an incomplete picture and starts over with a new `Reset`.
-    fn reset(&self, conversation: Conversation, before_load: u64) -> (u64, Vec<SessionEvent>) {
+    ///
+    /// `None` when the buffer was invalidated during the load: `conversation` may be older.
+    fn reset(
+        &self,
+        conversation: Conversation,
+        before_load: u64,
+    ) -> Option<(u64, Vec<SessionEvent>)> {
         let state = self.state();
+        if state.invalidated_at > before_load {
+            return None;
+        }
         let entries = &state.entries;
         let first_seq = state.resumable_from() + 1;
 
@@ -226,11 +321,7 @@ impl EventBuffer {
                 .map(|entry| Event::clone(&entry.event))
                 .collect(),
             None => {
-                let saved: HashSet<&str> = conversation
-                    .messages()
-                    .iter()
-                    .filter_map(|message| message.id.as_deref())
-                    .collect();
+                let saved: HashSet<&str> = message_ids(&conversation).collect();
                 // What precedes a replacement was removed from the conversation on purpose.
                 let start = entries
                     .iter()
@@ -249,11 +340,26 @@ impl EventBuffer {
             }
         };
 
+        let replacement = unsaved.iter().find_map(|event| match event {
+            Event::HistoryReplaced { conversation } => Some(conversation),
+            _ => None,
+        });
+        let shown: HashSet<&str> = message_ids(replacement.unwrap_or(&conversation))
+            .chain(unsaved.iter().filter_map(message_id))
+            .collect();
+        let unanswered: Vec<Event> = state
+            .unanswered
+            .iter()
+            .filter(|unanswered| message_id(&unanswered.event).is_none_or(|id| !shown.contains(id)))
+            .map(|unanswered| Event::clone(&unanswered.event))
+            .collect();
+
         let mut events: Vec<SessionEvent> = std::iter::once(Event::Reset {
             conversation,
             active_run_id: state.active_run_id.clone(),
         })
         .chain(unsaved)
+        .chain(unanswered)
         .map(|event| SessionEvent {
             id: INCOMPLETE_RESET,
             event,
@@ -262,7 +368,7 @@ impl EventBuffer {
         if let Some(last) = events.last_mut() {
             last.id = self.id(state.last_seq);
         }
-        (state.last_seq, events)
+        Some((state.last_seq, events))
     }
 
     fn id(&self, seq: u64) -> EventId {
@@ -281,9 +387,23 @@ fn is_saved(event: &Event, saved: &HashSet<&str>) -> bool {
     match event {
         // The prompt is saved under the id of its run.
         Event::RunStarted { run_id, .. } => saved.contains(run_id.as_str()),
-        Event::Message { message } => message.id.as_deref().is_some_and(|id| saved.contains(id)),
+        Event::Message { .. } => message_id(event).is_some_and(|id| saved.contains(id)),
         Event::HistoryReplaced { .. } => true,
         _ => false,
+    }
+}
+
+fn message_ids(conversation: &Conversation) -> impl Iterator<Item = &str> {
+    conversation
+        .messages()
+        .iter()
+        .filter_map(|message| message.id.as_deref())
+}
+
+fn message_id(event: &Event) -> Option<&str> {
+    match event {
+        Event::Message { message } => message.id.as_deref(),
+        _ => None,
     }
 }
 
@@ -310,7 +430,6 @@ fn json_len(event: &Event) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::message::Message;
     use futures::{FutureExt, StreamExt};
 
     fn message(id: &str, text: &str) -> Event {
@@ -479,5 +598,84 @@ mod tests {
 
         let mut later = subscribe(&buffer, None, &["summary", "old"]);
         assert_eq!(names(&ready(&mut later)), ["reset"]);
+    }
+
+    fn ask(buffer: &EventBuffer, id: &str, kind: RequestKind) {
+        let request = Request {
+            id: id.to_string(),
+            kind,
+        };
+        let message = Message::assistant()
+            .with_id(format!("message_{id}"))
+            .with_text("may I?");
+        buffer.append_message(message, vec![request]);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_request_survives_until_it_is_settled() {
+        let buffer = Arc::new(EventBuffer::with_limits(1, 3, MAX_BYTES));
+        buffer.append(run_started("run_1"));
+        ask(&buffer, "subagent", RequestKind::SubagentApproval);
+        ask(&buffer, "call", RequestKind::Approval);
+
+        // Replayed from the entries, so not once more.
+        let mut early = subscribe(&buffer, None, &["run_1"]);
+        assert_eq!(names(&ready(&mut early)), ["reset", "message", "message"]);
+
+        buffer.append(Event::HistoryReplaced {
+            conversation: saved(&["summary"]),
+        });
+        assert_eq!(names(&ready(&mut early)), ["history_replaced"]);
+        for id in ["a", "b", "c"] {
+            buffer.append(message(id, id));
+        }
+        let mut late = subscribe(&buffer, None, &["summary", "a", "b", "c"]);
+        let reset = ready(&mut late);
+        assert_eq!(names(&reset), ["reset", "message", "message"]);
+        assert_eq!(reset[2].id, buffer.id(8));
+        let mut known = subscribe(
+            &buffer,
+            None,
+            &["a", "b", "c", "message_subagent", "message_call"],
+        );
+        assert_eq!(names(&ready(&mut known)), ["reset"]);
+
+        buffer.append(Event::Message {
+            message: Message::user()
+                .with_id("d")
+                .with_tool_response("call", Ok(rmcp::model::CallToolResult::success(vec![]))),
+        });
+        let ids: Vec<_> = buffer.unanswered().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["subagent"]);
+        buffer.settle("subagent");
+        assert!(buffer.unanswered().is_empty());
+
+        ask(&buffer, "form", RequestKind::Form);
+        buffer.finish_run("run_1".to_string(), RunOutcome::Completed, || ());
+        assert!(buffer.unanswered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_invalidation_resets_every_subscriber_also_during_a_load() {
+        let buffer = Arc::new(EventBuffer::new());
+        let mut live = subscribe(&buffer, None, &[]);
+        assert!(ready(&mut live).is_empty());
+        buffer.invalidate();
+        assert_eq!(names(&ready(&mut live)), ["reset"]);
+        assert!(ready(&mut live).is_empty());
+
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut loading = buffer.subscribe(None, {
+            let buffer = Arc::clone(&buffer);
+            let loads = Arc::clone(&loads);
+            move || {
+                if loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    buffer.invalidate();
+                }
+                async { Ok(Conversation::default()) }
+            }
+        });
+        assert_eq!(names(&ready(&mut loading)), ["reset"]);
+        assert_eq!(loads.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 }

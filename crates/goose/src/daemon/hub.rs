@@ -1,31 +1,43 @@
+use std::collections::HashSet;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once, Weak};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use lru::LruCache;
+use oi_kit_providers::model::ModelConfig;
+use rmcp::model::ElicitationAction;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::buffer::EventBuffer;
+use super::buffer::{EventBuffer, Request, RequestKind};
 use super::protocol::{
     Command, CommandAccepted, CreateSession, DaemonError, Event, EventId, RunOutcome, SessionEvent,
-    SessionInfo,
+    SessionInfo, SessionSettings, UpdateSettings,
 };
 use crate::acp::server_factory::AcpServer;
+use crate::action_required_manager::InactiveElicitation;
 use crate::agents::extension_manager::client_context;
+use crate::agents::provider_manager::model_config_for;
 use crate::agents::{AgentEvent, Attachment, SessionConfig, StartRunError, StateMachineServices};
-use crate::config::{resolve_extensions_for_new_session, Config};
-use crate::conversation::message::{Message, MessageContent, SystemNotificationType};
+use crate::config::{configured_model_for_provider, resolve_extensions_for_new_session, Config};
+use crate::context_limit::get_context_limit;
+use crate::conversation::message::{
+    ActionRequiredData, Message, MessageContent, SystemNotificationType,
+};
 use crate::conversation::Conversation;
-use crate::model_config::resolve_provider_and_model_config;
+use crate::elicitation::pending_elicitation;
+use crate::model_config::{model_config_from_user_config, resolve_provider_and_model_config};
 use crate::plugins::mcp_servers::enabled_plugin_mcp_servers;
+use crate::providers::inventory::ProviderInventoryService;
+use crate::providers::{get_from_registry, is_acp_provider};
 use crate::session::session_manager::SessionType;
 use crate::session::Session;
 
@@ -33,27 +45,78 @@ use crate::session::Session;
 /// first, and their clients continue with a `Reset`.
 const MAX_BUFFERS: usize = 32;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Far more than can wait to be read; the ids of read ones are in the conversation.
+const MAX_STEER_IDS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 /// Runs agent sessions for clients that come and go: a run belongs to the hub and ends when
 /// it is done or cancelled, not when a client disconnects.
 pub struct DaemonHub {
+    this: Weak<Self>,
     server: Arc<AcpServer>,
     buffers: Mutex<LruCache<String, Arc<EventBuffer>>>,
+    /// Run id and message id of the steers accepted last.
+    steers: Mutex<LruCache<(String, String), ()>>,
     runs: TaskTracker,
+    /// The ids of the hub's own runs; the buffers have the events of these only.
+    own_runs: Arc<Mutex<HashSet<String>>>,
+    observe_runs: Once,
     shutdown: CancellationToken,
     next_connection: AtomicU64,
 }
 
 impl DaemonHub {
     pub fn new(server: Arc<AcpServer>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
             server,
             buffers: Mutex::new(LruCache::unbounded()),
+            steers: Mutex::new(LruCache::new(MAX_STEER_IDS)),
             runs: TaskTracker::new(),
+            own_runs: Arc::default(),
+            observe_runs: Once::new(),
             shutdown: CancellationToken::new(),
             // Counts down, away from the ids of the ACP connections, which count up from 0.
             next_connection: AtomicU64::new(u64::MAX),
         })
+    }
+
+    /// Every buffer is created after a call of this, so no run of another client is missed.
+    async fn services(&self) -> Result<Arc<StateMachineServices>> {
+        let services = self.server.services().await?;
+        self.observe_runs.call_once(|| {
+            let hub = Weak::clone(&self.this);
+            services.runtime.runs.observe(move |session_id, run_id| {
+                if let Some(hub) = hub.upgrade() {
+                    hub.run_changed(session_id, run_id);
+                }
+            });
+        });
+        Ok(services)
+    }
+
+    /// A run of another client changes the conversation without passing its events here.
+    fn run_changed(&self, session_id: &str, run_id: Option<&str>) {
+        // Checked first: `finish_run` removes an own run while it holds the buffer's lock.
+        let own = run_id.is_some_and(|run_id| {
+            self.own_runs
+                .lock()
+                .expect("own runs poisoned")
+                .contains(run_id)
+        });
+        if own {
+            return;
+        }
+        if let Some(buffer) = self.existing_buffer(session_id) {
+            buffer.invalidate();
+        }
+    }
+
+    fn existing_buffer(&self, session_id: &str) -> Option<Arc<EventBuffer>> {
+        self.buffers
+            .lock()
+            .expect("event buffers poisoned")
+            .peek(session_id)
+            .cloned()
     }
 
     pub async fn create_session(
@@ -86,7 +149,7 @@ impl DaemonHub {
     }
 
     pub async fn session(&self, session_id: &str) -> Result<SessionInfo, DaemonError> {
-        let services = self.server.services().await?;
+        let services = self.services().await?;
         let session = find_session(&services, session_id).await?;
         Ok(SessionInfo {
             active_run_id: services.runtime.runs.agent_run_id(session_id),
@@ -106,6 +169,41 @@ impl DaemonHub {
         run_to_completion(async move { hub.execute(session_id, command).await }).await
     }
 
+    pub async fn settings(&self, session_id: &str) -> Result<SessionSettings, DaemonError> {
+        let services = self.services().await?;
+        let session_id = session_id.to_string();
+        run_to_completion(async move {
+            let session = find_session(&services, &session_id).await?;
+            // Its provider is released together with the session.
+            services.touch_session(&session_id).await;
+            let provider = services.providers.provider_for(&session).await?;
+            let model = model_config_for(&session)?.model_name;
+            let context_limit = get_context_limit(provider.as_ref(), &model).await?;
+            Ok(SessionSettings {
+                provider: provider.get_name().to_string(),
+                model,
+                mode: session.goose_mode,
+                context_used: session.usage.total_tokens.unwrap_or(0).max(0) as usize,
+                context_limit,
+            })
+        })
+        .await
+    }
+
+    pub async fn update_settings(
+        self: &Arc<Self>,
+        session_id: &str,
+        update: UpdateSettings,
+    ) -> Result<SessionSettings, DaemonError> {
+        let hub = Arc::clone(self);
+        let session_id = session_id.to_string();
+        run_to_completion(async move {
+            hub.change_settings(&session_id, update).await?;
+            hub.settings(&session_id).await
+        })
+        .await
+    }
+
     /// The events after `after`, then the live ones. When that position is not available,
     /// and for a session older than its buffer, the stream starts with `Event::Reset`.
     pub async fn subscribe(
@@ -113,16 +211,36 @@ impl DaemonHub {
         session_id: &str,
         after: Option<EventId>,
     ) -> Result<BoxStream<'static, SessionEvent>, DaemonError> {
-        let services = self.server.services().await?;
+        let services = self.services().await?;
         find_session(&services, session_id).await?;
         let buffer = self.buffer(session_id, EventBuffer::with_history)?;
         let session_manager = Arc::clone(&services.session_manager);
         let session_id = session_id.to_string();
+        let loading = Arc::clone(&buffer);
         Ok(buffer.subscribe(after, move || {
             let session_manager = Arc::clone(&session_manager);
             let session_id = session_id.clone();
+            let buffer = Arc::clone(&loading);
             async move {
                 let session = session_manager.get_session(&session_id, true).await?;
+                // Nothing announces that a form was answered elsewhere or timed out, or that
+                // the subagent that asked has ended.
+                for request in buffer.unanswered() {
+                    let waiting = match request.kind {
+                        RequestKind::Approval => true,
+                        RequestKind::SubagentApproval => {
+                            session_manager.action_required().is_forwarded(&request.id)
+                        }
+                        RequestKind::Form => {
+                            pending_elicitation(&session_manager, &session_id, &request.id)
+                                .await
+                                .is_some()
+                        }
+                    };
+                    if !waiting {
+                        buffer.settle(&request.id);
+                    }
+                }
                 Ok(session.conversation.unwrap_or_default())
             }
         }))
@@ -140,7 +258,16 @@ impl DaemonHub {
         {
             warn!("Shutting down while agent runs are still stopping");
         }
-        for (_, buffer) in self.buffers.lock().expect("event buffers poisoned").iter() {
+        // Not closed under the map's lock: a run that ends holds its buffer's lock while it
+        // waits for the run registry, which holds its own while `run_changed` uses the map.
+        let buffers: Vec<_> = self
+            .buffers
+            .lock()
+            .expect("event buffers poisoned")
+            .iter()
+            .map(|(_, buffer)| Arc::clone(buffer))
+            .collect();
+        for buffer in buffers {
             buffer.close();
         }
     }
@@ -155,7 +282,7 @@ impl DaemonHub {
             )));
         }
 
-        let services = self.server.services().await?;
+        let services = self.services().await?;
         let config = Config::global();
         let (provider, model_config) =
             resolve_provider_and_model_config(config, None, None, None).await?;
@@ -207,7 +334,7 @@ impl DaemonHub {
         command: Command,
     ) -> Result<CommandAccepted, DaemonError> {
         self.refuse_during_shutdown()?;
-        let services = self.server.services().await?;
+        let services = self.services().await?;
         find_session(&services, &session_id).await?;
         let runs = &services.runtime.runs;
         let run_id = match command {
@@ -221,12 +348,19 @@ impl DaemonHub {
                 }
                 run_id
             }
-            Command::Steer { run_id, text } => {
+            Command::Steer {
+                run_id,
+                message_id,
+                text,
+            } => {
                 require_text(&text)?;
+                if message_id.trim().is_empty() {
+                    return Err(DaemonError::Invalid("the message_id is empty".to_string()));
+                }
                 require_active_run(&services, &session_id, &run_id)?;
-                let message = Message::user()
-                    .with_text(text)
-                    .with_id(format!("steer_{}", Uuid::new_v4()));
+                self.claim_steer_id(&services, &session_id, &run_id, &message_id)
+                    .await?;
+                let message = Message::user().with_text(text).with_id(message_id);
                 services.steer(&session_id, message).await?;
                 run_id
             }
@@ -237,17 +371,129 @@ impl DaemonHub {
                 let run_id = runs
                     .agent_run_id(&session_id)
                     .ok_or_else(|| DaemonError::Conflict("no active run".to_string()))?;
-                services
+                let result = services
                     .submit_tool_confirmation(&session_id, &request_id, permission)
                     .await
                     .map_err(|error| match error.is::<sqlx::Error>() {
                         true => DaemonError::Internal(error),
                         false => DaemonError::Conflict(error.to_string()),
-                    })?;
+                    });
+                self.settle_request(&session_id, &request_id, &result);
+                result?;
+                run_id
+            }
+            Command::Answer {
+                request_id,
+                action,
+                data,
+            } => {
+                if action == ElicitationAction::Accept && !data.is_object() {
+                    return Err(DaemonError::Invalid(
+                        "the data of an accepted form must be an object".to_string(),
+                    ));
+                }
+                let run_id = runs
+                    .agent_run_id(&session_id)
+                    .ok_or_else(|| DaemonError::Conflict("no active run".to_string()))?;
+                let result = answer_elicitation(
+                    &services,
+                    session_id.clone(),
+                    request_id.clone(),
+                    action,
+                    data,
+                )
+                .await;
+                self.settle_request(&session_id, &request_id, &result);
+                result?;
                 run_id
             }
         };
         Ok(CommandAccepted { run_id })
+    }
+
+    /// A conflict means that the request was answered elsewhere or that nothing waits for it.
+    fn settle_request(&self, session_id: &str, request_id: &str, result: &Result<(), DaemonError>) {
+        if !matches!(result, Ok(()) | Err(DaemonError::Conflict(_))) {
+            return;
+        }
+        if let Some(buffer) = self.existing_buffer(session_id) {
+            buffer.settle(request_id);
+        }
+    }
+
+    async fn change_settings(
+        &self,
+        session_id: &str,
+        update: UpdateSettings,
+    ) -> Result<(), DaemonError> {
+        self.refuse_during_shutdown()?;
+        let services = self.services().await?;
+        let _change = SettingsChange::begin(Arc::clone(&services), session_id)?;
+        let session = find_session(&services, session_id).await?;
+        let UpdateSettings {
+            mode,
+            provider,
+            model,
+            name,
+        } = update;
+        if name.as_ref().is_some_and(|name| name.trim().is_empty()) {
+            return Err(DaemonError::Invalid("the name is empty".to_string()));
+        }
+        services.touch_session(session_id).await;
+        let switch = if provider.is_some() || model.is_some() {
+            resolve_model_switch(&services, session, provider.as_deref(), model.as_deref()).await?
+        } else {
+            None
+        };
+
+        if let Some((provider, model_config)) = switch {
+            services
+                .switch_provider(session_id, &provider, model_config)
+                .await?;
+        }
+        if let Some(mode) = mode {
+            services.update_goose_mode(mode, session_id).await?;
+        }
+        if let Some(name) = name {
+            services
+                .session_manager
+                .update(session_id)
+                .user_provided_name(name)
+                .apply()
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Refuses an id that a saved message or a steer still waiting to be read has.
+    async fn claim_steer_id(
+        &self,
+        services: &StateMachineServices,
+        session_id: &str,
+        run_id: &str,
+        message_id: &str,
+    ) -> Result<(), DaemonError> {
+        let saved = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE message_id = ? AND session_id = ?)",
+        )
+        .bind(message_id)
+        .bind(session_id)
+        .fetch_one(services.session_manager.storage().pool().await?)
+        .await
+        .map_err(|error| DaemonError::Internal(error.into()))?;
+        let claimed = saved
+            || self
+                .steers
+                .lock()
+                .expect("steer ids poisoned")
+                .put((run_id.to_string(), message_id.to_string()), ())
+                .is_some();
+        if claimed {
+            return Err(DaemonError::Conflict(format!(
+                "the session already has a message '{message_id}'"
+            )));
+        }
+        Ok(())
     }
 
     async fn start(
@@ -263,6 +509,7 @@ impl DaemonHub {
         let buffer = self.buffer(&session_id, EventBuffer::with_history)?;
         let run_id = format!("run_{}", Uuid::new_v4());
         let run = Run {
+            _own: OwnRun::new(&self.own_runs, &run_id),
             // Its own connection keeps the session open when an ACP client closes it.
             connection: self.next_connection.fetch_sub(1, Ordering::Relaxed),
             cancel: self.shutdown.child_token(),
@@ -368,6 +615,195 @@ fn require_active_run(
     }
 }
 
+/// Keeps every client from starting a run while the settings of a session change. No client
+/// sees it as a run.
+struct SettingsChange {
+    services: Arc<StateMachineServices>,
+    session_id: String,
+}
+
+impl SettingsChange {
+    fn begin(services: Arc<StateMachineServices>, session_id: &str) -> Result<Self, DaemonError> {
+        let runs = &services.runtime.runs;
+        if !runs.reserve(session_id) {
+            return Err(DaemonError::Conflict(match runs.agent_run_id(session_id) {
+                Some(run_id) => format!("the session has the active run '{run_id}'"),
+                None => "the session has an active Live conversation or its settings are changing"
+                    .to_string(),
+            }));
+        }
+        Ok(Self {
+            services,
+            session_id: session_id.to_string(),
+        })
+    }
+}
+
+impl Drop for SettingsChange {
+    fn drop(&mut self) {
+        self.services.runtime.runs.release(&self.session_id);
+    }
+}
+
+/// The provider and model configuration to switch to, or `None` when the session already
+/// uses them.
+async fn resolve_model_switch(
+    services: &StateMachineServices,
+    mut session: Session,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Result<Option<(String, ModelConfig)>, DaemonError> {
+    let config = Config::global();
+    let current_provider = services.providers.provider_for(&session).await?;
+    let current_name = current_provider.get_name();
+    let current_config = model_config_for(&session)?;
+
+    let target = provider.map_or(current_name, str::trim);
+    if target.is_empty() {
+        return Err(DaemonError::Invalid("the provider is empty".to_string()));
+    }
+    if get_from_registry(target).await.is_err() {
+        return Err(DaemonError::Invalid(format!("unknown provider '{target}'")));
+    }
+    if is_acp_provider(target) {
+        return Err(DaemonError::Invalid(format!(
+            "switching the model is not supported for the ACP provider '{target}'"
+        )));
+    }
+    if current_provider.manages_own_context() {
+        return Err(manages_own_context(current_name));
+    }
+
+    let model = model.map(str::trim).filter(|model| !model.is_empty());
+    if model.is_some_and(|model| model.contains(char::is_whitespace)) {
+        return Err(DaemonError::Invalid(
+            "the model must not contain spaces".to_string(),
+        ));
+    }
+    let model = match model {
+        Some(model) => model.to_string(),
+        None if target == current_name => current_config.model_name.clone(),
+        None => match configured_model_for_provider(config, target) {
+            Some(model) => model,
+            None => {
+                let inventory =
+                    ProviderInventoryService::new(services.session_manager.storage().clone());
+                inventory
+                    .find_entry_for_provider(target)
+                    .await
+                    .is_some_and(|entry| {
+                        entry
+                            .models
+                            .iter()
+                            .any(|model| model.id == current_config.model_name)
+                    })
+                    .then(|| current_config.model_name.clone())
+                    .ok_or_else(|| {
+                        DaemonError::Invalid(format!(
+                            "specify a model to switch to the provider '{target}'"
+                        ))
+                    })?
+            }
+        },
+    };
+
+    let model_config = model_config_from_user_config(target, &model)
+        .map_err(|error| DaemonError::Invalid(format!("invalid model configuration: {error}")))?
+        .with_temperature(current_config.temperature)
+        .with_toolshim(current_config.toolshim)
+        .with_toolshim_model(current_config.toolshim_model.clone());
+    let configured_effort = config.get_goose_thinking_effort();
+    if target == current_name
+        && model_config.model_name == current_config.model_name
+        && model_config.thinking_effort().or(configured_effort)
+            == current_config.thinking_effort().or(configured_effort)
+    {
+        return Ok(None);
+    }
+
+    session.provider_name = Some(target.to_string());
+    let new_provider = services
+        .providers
+        .provider_for(&session)
+        .await
+        .map_err(|error| {
+            DaemonError::Invalid(format!(
+                "cannot switch to the provider '{target}': {error:#}"
+            ))
+        })?;
+    if new_provider.manages_own_context() {
+        return Err(manages_own_context(target));
+    }
+    Ok(Some((target.to_string(), model_config)))
+}
+
+fn manages_own_context(provider: &str) -> DaemonError {
+    DaemonError::Invalid(format!(
+        "switching the model or provider is not supported for '{provider}' because it manages its own conversation context"
+    ))
+}
+
+async fn answer_elicitation(
+    services: &Arc<StateMachineServices>,
+    session_id: String,
+    request_id: String,
+    action: ElicitationAction,
+    data: serde_json::Value,
+) -> Result<(), DaemonError> {
+    let inactive = format!("the request '{request_id}' is not active");
+    // Also refuses the request of another session, which `reply` reports as a general error.
+    if pending_elicitation(&services.session_manager, &session_id, &request_id)
+        .await
+        .is_none()
+    {
+        return Err(DaemonError::Conflict(inactive));
+    }
+    let response = Message::user()
+        .with_content(MessageContent::action_required_elicitation_response(
+            request_id, data, action,
+        ))
+        .with_visibility(false, true);
+    let session_config = SessionConfig {
+        id: session_id,
+        schedule_id: None,
+        max_turns: None,
+    };
+    // An answer goes to the waiting tool call without starting a turn, so its stream is empty.
+    match services.reply(response, session_config, None).await {
+        Ok(_) => Ok(()),
+        Err(error) if error.is::<InactiveElicitation>() => Err(DaemonError::Conflict(inactive)),
+        Err(error) => Err(DaemonError::Internal(error)),
+    }
+}
+
+/// Marks a run as the hub's own from before it is registered until after it is removed.
+struct OwnRun {
+    own_runs: Arc<Mutex<HashSet<String>>>,
+    run_id: String,
+}
+
+impl OwnRun {
+    fn new(own_runs: &Arc<Mutex<HashSet<String>>>, run_id: &str) -> Self {
+        own_runs
+            .lock()
+            .expect("own runs poisoned")
+            .insert(run_id.to_string());
+        Self {
+            own_runs: Arc::clone(own_runs),
+            run_id: run_id.to_string(),
+        }
+    }
+}
+
+impl Drop for OwnRun {
+    fn drop(&mut self) {
+        self.own_runs
+            .lock()
+            .expect("own runs poisoned")
+            .remove(&self.run_id);
+    }
+}
+
 struct Run {
     run_id: String,
     session_id: String,
@@ -375,6 +811,7 @@ struct Run {
     cancel: CancellationToken,
     services: Arc<StateMachineServices>,
     buffer: Arc<EventBuffer>,
+    _own: OwnRun,
 }
 
 impl Run {
@@ -398,7 +835,8 @@ impl Run {
                         format!("the session already has the active run '{run_id}'")
                     }
                     StartRunError::LiveVoiceInteractionExists => {
-                        "the session has an active Live conversation".to_string()
+                        "the session has an active Live conversation or its settings are changing"
+                            .to_string()
                     }
                     StartRunError::LiveVoiceInteractionMissing => {
                         unreachable!("prompt runs do not require Live")
@@ -450,13 +888,14 @@ impl Run {
             .services
             .reply(message, session_config, Some(self.cancel.clone()))
             .await?;
-        let mut last_message_was_error = false;
+        let mut saw_error = false;
         while let Some(event) = events.next().await {
             let event = match event? {
-                // Elicitation requests are among these, but no command answers them yet.
                 AgentEvent::Message(message) => {
-                    last_message_was_error = message.error_kind().is_some();
-                    Event::Message { message }
+                    saw_error |= message.error_kind().is_some();
+                    let requests = self.requests(&message);
+                    self.buffer.append_message(message, requests);
+                    continue;
                 }
                 AgentEvent::Usage(usage) => Event::Usage {
                     input_tokens: usage.usage.input_tokens,
@@ -469,21 +908,55 @@ impl Run {
             };
             self.buffer.append(event);
         }
-        if !last_message_was_error {
+        if !saw_error {
             return Ok(None);
         }
-        // It may have been a subagent's; the run failed if its own conversation ends with it.
+        // It may have been a subagent's, or the agent recovered from it.
         let session = self
             .services
             .session_manager
             .get_session(&self.session_id, true)
             .await?;
-        Ok(session
-            .conversation
-            .as_ref()
-            .and_then(Conversation::last)
-            .and_then(error_text))
+        Ok(session.conversation.as_ref().and_then(final_error))
     }
+
+    fn requests(&self, message: &Message) -> Vec<Request> {
+        message
+            .content
+            .iter()
+            .filter_map(|content| {
+                let MessageContent::ActionRequired(action) = content else {
+                    return None;
+                };
+                let (id, kind) = match &action.data {
+                    ActionRequiredData::Elicitation { id, .. } => (id, RequestKind::Form),
+                    ActionRequiredData::ToolConfirmation { id, .. } => {
+                        let manager = self.services.session_manager.action_required();
+                        match manager.is_forwarded(id) {
+                            true => (id, RequestKind::SubagentApproval),
+                            false => (id, RequestKind::Approval),
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(Request {
+                    id: id.clone(),
+                    kind,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The error the conversation ends with. Hidden notes, for instance about subagents that were
+/// stopped with the run, may follow it.
+fn final_error(conversation: &Conversation) -> Option<String> {
+    conversation
+        .messages()
+        .iter()
+        .rev()
+        .find(|message| message.is_user_visible())
+        .and_then(error_text)
 }
 
 fn error_text(message: &Message) -> Option<String> {
@@ -503,24 +976,26 @@ mod tests {
     use super::*;
     use crate::acp::server::AcpBuiltinSelection;
     use crate::acp::server_factory::AcpServerFactoryConfig;
+    use crate::action_required_manager::ElicitationOutcome;
     use crate::agents::GoosePlatform;
     use crate::config::GooseMode;
+    use crate::conversation::message::MessageErrorKind;
     use crate::permission::Permission;
     use crate::providers::base::{MessageStream, Provider};
     use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
     use oi_kit_providers::errors::ProviderError;
-    use oi_kit_providers::model::ModelConfig;
     use tokio::sync::Semaphore;
 
     /// Answers "partial answer", waiting for a permit in the middle.
     struct GatedProvider {
+        name: &'static str,
         gate: Arc<Semaphore>,
     }
 
     #[async_trait::async_trait]
     impl Provider for GatedProvider {
         fn get_name(&self) -> &str {
-            "gated"
+            self.name
         }
 
         async fn get_context_limit(&self, _model: &str, _override: Option<usize>) -> usize {
@@ -593,6 +1068,7 @@ mod tests {
                 .set_provider(
                     &session.id,
                     Arc::new(GatedProvider {
+                        name: "gated",
                         gate: Arc::clone(&gate),
                     }),
                 )
@@ -603,6 +1079,18 @@ mod tests {
                 gate,
                 dir,
             }
+        }
+
+        async fn services(&self) -> Arc<StateMachineServices> {
+            self.hub.server.services().await.unwrap()
+        }
+
+        async fn settings(&self) -> SessionSettings {
+            self.hub.settings(&self.session_id).await.unwrap()
+        }
+
+        async fn update(&self, update: UpdateSettings) -> Result<SessionSettings, DaemonError> {
+            self.hub.update_settings(&self.session_id, update).await
         }
 
         async fn send(&self, command: Command) -> Result<String, DaemonError> {
@@ -851,5 +1339,271 @@ mod tests {
         assert_eq!(buffers.len(), MAX_BUFFERS);
         assert!(!buffers.contains("idle"));
         assert!(Arc::ptr_eq(buffers.peek("in use").unwrap(), &in_use));
+    }
+
+    #[tokio::test]
+    async fn settings_are_changed_and_read_back() {
+        let fixture = Fixture::new().await;
+        let before = fixture.settings().await;
+        assert_eq!(
+            (before.provider.as_str(), before.model.as_str()),
+            ("gated", "model")
+        );
+        assert_eq!(before.mode, GooseMode::Auto);
+        assert_eq!((before.context_used, before.context_limit), (0, 100_000));
+
+        let services = fixture.services().await;
+        // Switching needs a registered provider name.
+        services
+            .session_manager
+            .update(&fixture.session_id)
+            .provider_name("openai")
+            .apply()
+            .await
+            .unwrap();
+        services
+            .providers
+            .set_provider(
+                &fixture.session_id,
+                Arc::new(GatedProvider {
+                    name: "openai",
+                    gate: Arc::clone(&fixture.gate),
+                }),
+            )
+            .await;
+        let update = UpdateSettings {
+            mode: Some(GooseMode::Approve),
+            provider: None,
+            model: Some("gpt-4o".to_string()),
+            name: Some("renamed".to_string()),
+        };
+        let updated = fixture.update(update).await.unwrap();
+        assert_eq!(updated.mode, GooseMode::Approve);
+
+        let after = fixture.settings().await;
+        assert_eq!(
+            (after.provider.as_str(), after.model.as_str()),
+            ("openai", "gpt-4o")
+        );
+        assert_eq!(after.mode, GooseMode::Approve);
+        let session = fixture.hub.session(&fixture.session_id).await.unwrap();
+        assert_eq!(session.name, "renamed");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_update_changes_nothing() {
+        let fixture = Fixture::new().await;
+        for (provider, name) in [
+            (Some("no-such-provider"), None),
+            (Some(" "), None),
+            (
+                Some(crate::providers::claude_acp::CLAUDE_ACP_PROVIDER_NAME),
+                None,
+            ),
+            (None, Some(" ")),
+        ] {
+            let update = UpdateSettings {
+                mode: Some(GooseMode::Approve),
+                provider: provider.map(str::to_string),
+                model: None,
+                name: name.map(str::to_string),
+            };
+            assert!(matches!(
+                fixture.update(update).await,
+                Err(DaemonError::Invalid(_))
+            ));
+        }
+        assert_eq!(fixture.settings().await.mode, GooseMode::Auto);
+    }
+
+    #[tokio::test]
+    async fn settings_and_runs_exclude_each_other() {
+        let fixture = Fixture::new().await;
+        let approve = UpdateSettings {
+            mode: Some(GooseMode::Approve),
+            ..Default::default()
+        };
+
+        let change = SettingsChange::begin(fixture.services().await, &fixture.session_id).unwrap();
+        assert!(matches!(
+            fixture.start().await,
+            Err(DaemonError::Conflict(_))
+        ));
+        drop(change);
+
+        let run_id = fixture.start().await.unwrap();
+        let Err(DaemonError::Conflict(message)) = fixture.update(approve).await else {
+            panic!("an update during a run must be refused");
+        };
+        assert!(message.contains(&run_id));
+        assert_eq!(fixture.settings().await.mode, GooseMode::Auto);
+    }
+
+    #[tokio::test]
+    async fn a_steer_is_emitted_with_the_id_of_the_client() {
+        let fixture = Fixture::new().await;
+        let mut events = fixture.subscribe(None).await;
+        let run_id = fixture.start().await.unwrap();
+        until(&mut events, is_partial).await;
+        let steer = |message_id: &str| Command::Steer {
+            run_id: run_id.clone(),
+            message_id: message_id.to_string(),
+            text: "look again".to_string(),
+        };
+
+        assert!(matches!(
+            fixture.send(steer(" ")).await,
+            Err(DaemonError::Invalid(_))
+        ));
+        fixture.send(steer("mine")).await.unwrap();
+        // The first is still waiting to be read; the second, the prompt, is already saved.
+        for used in ["mine", run_id.as_str()] {
+            assert!(matches!(
+                fixture.send(steer(used)).await,
+                Err(DaemonError::Conflict(_))
+            ));
+        }
+
+        fixture.gate.add_permits(2);
+        let events = until(&mut events, is_finished).await;
+        let steered: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Message { message } if message.as_concat_text() == "look again" => {
+                    message.id.as_deref()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steered, ["mine"]);
+    }
+
+    #[tokio::test]
+    async fn an_elicitation_is_answered_once() {
+        let fixture = Fixture::new().await;
+        let mut events = fixture.subscribe(None).await;
+        fixture.start().await.unwrap();
+        until(&mut events, is_partial).await;
+        let data = serde_json::json!({ "name": "goose" });
+        let answer = |request_id: &str| Command::Answer {
+            request_id: request_id.to_string(),
+            action: ElicitationAction::Accept,
+            data: data.clone(),
+        };
+        assert!(matches!(
+            fixture.send(answer("unknown")).await,
+            Err(DaemonError::Conflict(_))
+        ));
+
+        let manager = fixture.services().await.session_manager.action_required();
+        let mut requests = manager
+            .register_action_required_stream(fixture.session_id.clone(), "call".to_string())
+            .await;
+        let request = manager.request_and_wait(
+            fixture.session_id.clone(),
+            "call".to_string(),
+            "Your name?".to_string(),
+            serde_json::json!({ "type": "object" }),
+            Duration::from_secs(20),
+        );
+        let respond = async {
+            let message = requests.recv().await.unwrap();
+            let MessageContent::ActionRequired(action) = &message.content[0] else {
+                panic!("expected a request, got {message:?}");
+            };
+            let ActionRequiredData::Elicitation { id, .. } = &action.data else {
+                panic!("expected an elicitation, got {message:?}");
+            };
+            fixture.send(answer(id)).await.unwrap();
+            id.clone()
+        };
+        let (outcome, request_id) = tokio::join!(request, respond);
+        assert_eq!(outcome.unwrap(), ElicitationOutcome::Accept(data.clone()));
+        assert!(matches!(
+            fixture.send(answer(&request_id)).await,
+            Err(DaemonError::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_reset_repeats_a_subagent_request_only_while_the_subagent_waits() {
+        let fixture = Fixture::new().await;
+        let mut events = fixture.subscribe(None).await;
+        fixture.start().await.unwrap();
+        until(&mut events, is_partial).await;
+
+        let manager = fixture.services().await.session_manager.action_required();
+        let id = manager.forward(&fixture.session_id, "subagent", "call");
+        let buffer = fixture.hub.existing_buffer(&fixture.session_id).unwrap();
+        buffer.append_message(
+            Message::assistant()
+                .with_id("request")
+                .with_action_required(&id, "shell".to_string(), Default::default(), None),
+            vec![Request {
+                id: id.clone(),
+                kind: RequestKind::SubagentApproval,
+            }],
+        );
+        buffer.append(Event::HistoryReplaced {
+            conversation: Conversation::default(),
+        });
+
+        let mut waiting = fixture.subscribe(None).await;
+        assert_eq!(next(&mut waiting).await.event.name(), "reset");
+        assert!(matches!(
+            next(&mut waiting).await.event,
+            Event::Message { message } if message.id.as_deref() == Some("request")
+        ));
+
+        manager.forget_forwarded_from("subagent");
+        let mut ended = fixture.subscribe(None).await;
+        assert_eq!(next(&mut ended).await.event.name(), "reset");
+        assert!(buffer.unanswered().is_empty());
+    }
+
+    #[tokio::test]
+    async fn runs_of_other_clients_reset_the_subscribers() {
+        let fixture = Fixture::new().await;
+        let mut events = fixture.subscribe(None).await;
+        assert_eq!(next(&mut events).await.event.name(), "reset");
+        let services = fixture.services().await;
+        let runs = &services.runtime.runs;
+
+        assert!(runs
+            .start_prompt_run(
+                &fixture.session_id,
+                "run_acp".to_string(),
+                CancellationToken::new()
+            )
+            .is_ok());
+        assert_eq!(next(&mut events).await.event.name(), "reset");
+        assert!(runs.remove_agent_run(&fixture.session_id, "run_acp"));
+        assert_eq!(next(&mut events).await.event.name(), "reset");
+
+        // Neither a settings change nor the hub's own run does.
+        let update = UpdateSettings {
+            mode: Some(GooseMode::Approve),
+            ..Default::default()
+        };
+        fixture.update(update).await.unwrap();
+        fixture.gate.add_permits(1);
+        fixture.start().await.unwrap();
+        let run = until(&mut events, is_finished).await;
+        assert!(matches!(run[0], Event::RunStarted { .. }));
+        assert!(!run.iter().any(|event| matches!(event, Event::Reset { .. })));
+    }
+
+    #[test]
+    fn a_hidden_note_does_not_cover_the_final_error() {
+        let error = Message::assistant().with_error(MessageErrorKind::Other, "no network");
+        let note = Message::user()
+            .with_text("Subagent 1 was cancelled before it finished.")
+            .with_visibility(false, true);
+        let answer = Message::assistant().with_text("done");
+
+        let failed = Conversation::new_unvalidated([error.clone(), note.clone()]);
+        assert_eq!(final_error(&failed).as_deref(), Some("no network"));
+        let recovered = Conversation::new_unvalidated([error, answer, note]);
+        assert_eq!(final_error(&recovered), None);
     }
 }

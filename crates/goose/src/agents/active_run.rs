@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock, Weak},
+    sync::{Mutex, OnceLock, RwLock, Weak},
 };
 
 use super::services::StateMachineServices;
@@ -22,10 +22,14 @@ pub(crate) enum StartRunError {
     LiveVoiceInteractionMissing,
 }
 
+/// Gets the session and, unless a Live conversation began or ended, the id of the run.
+type RunObserver = Box<dyn Fn(&str, Option<&str>) + Send + Sync>;
+
 #[derive(Default)]
 pub struct ActiveRunRegistry {
     runs_by_session: Mutex<HashMap<String, SessionRunState>>,
     services: OnceLock<Weak<StateMachineServices>>,
+    observers: RwLock<Vec<RunObserver>>,
 }
 
 impl ActiveRunRegistry {
@@ -33,6 +37,27 @@ impl ActiveRunRegistry {
         self.services
             .set(services)
             .unwrap_or_else(|_| panic!("active run services already set"));
+    }
+
+    /// Calls `observer` whenever a run or Live conversation began or ended. It is called
+    /// under the registry's lock, so in order, and must not use the registry itself.
+    #[cfg(feature = "acp-http")]
+    pub(crate) fn observe(&self, observer: impl Fn(&str, Option<&str>) + Send + Sync + 'static) {
+        self.observers
+            .write()
+            .expect("run observers poisoned")
+            .push(Box::new(observer));
+    }
+
+    fn notify(&self, session_id: &str, run_id: Option<&str>) {
+        for observer in self
+            .observers
+            .read()
+            .expect("run observers poisoned")
+            .iter()
+        {
+            observer(session_id, run_id);
+        }
     }
 
     pub(crate) fn start_prompt_run(
@@ -59,12 +84,13 @@ impl ActiveRunRegistry {
             session_id.to_string(),
             SessionRunState {
                 agent_run: Some(ActiveRun {
-                    run_id,
+                    run_id: run_id.clone(),
                     cancel_token,
                 }),
                 live_active: false,
             },
         );
+        self.notify(session_id, Some(&run_id));
         Ok(())
     }
 
@@ -87,9 +113,10 @@ impl ActiveRunRegistry {
             });
         }
         state.agent_run = Some(ActiveRun {
-            run_id,
+            run_id: run_id.clone(),
             cancel_token,
         });
+        self.notify(session_id, Some(&run_id));
         Ok(())
     }
 
@@ -137,10 +164,31 @@ impl ActiveRunRegistry {
         if !state.live_active {
             runs.remove(session_id);
         }
+        self.notify(session_id, Some(run_id));
         true
     }
 
     pub(crate) fn start_live(&self, session_id: &str) -> bool {
+        self.occupy(session_id, true)
+    }
+
+    /// Keeps runs and Live conversations from starting until `release`, unless one is
+    /// active. Observers are not told.
+    #[cfg(feature = "acp-http")]
+    pub(crate) fn reserve(&self, session_id: &str) -> bool {
+        self.occupy(session_id, false)
+    }
+
+    pub(crate) fn finish_live(&self, session_id: &str) {
+        self.vacate(session_id, true);
+    }
+
+    #[cfg(feature = "acp-http")]
+    pub(crate) fn release(&self, session_id: &str) {
+        self.vacate(session_id, false);
+    }
+
+    fn occupy(&self, session_id: &str, observed: bool) -> bool {
         let mut runs = self
             .runs_by_session
             .lock()
@@ -155,10 +203,13 @@ impl ActiveRunRegistry {
                 live_active: true,
             },
         );
+        if observed {
+            self.notify(session_id, None);
+        }
         true
     }
 
-    pub(crate) fn finish_live(&self, session_id: &str) {
+    fn vacate(&self, session_id: &str, observed: bool) {
         let mut runs = self
             .runs_by_session
             .lock()
@@ -167,6 +218,9 @@ impl ActiveRunRegistry {
             state.live_active = false;
             if state.agent_run.is_none() {
                 runs.remove(session_id);
+            }
+            if observed {
+                self.notify(session_id, None);
             }
         }
         drop(runs);
@@ -232,5 +286,44 @@ mod tests {
 
         registry.finish_live("session");
         assert_eq!(registry.agent_run_id("session"), Some("delegated".into()));
+    }
+
+    #[test]
+    fn observers_see_runs_and_live_conversations_but_no_reservations() {
+        let registry = ActiveRunRegistry::default();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        registry.observe({
+            let seen = seen.clone();
+            move |session_id, run_id| {
+                seen.lock()
+                    .unwrap()
+                    .push((session_id.to_string(), run_id.map(str::to_string)));
+            }
+        });
+
+        assert!(registry.reserve("session"));
+        assert!(registry
+            .start_prompt_run("session", "refused".into(), CancellationToken::new())
+            .is_err());
+        registry.release("session");
+        assert!(seen.lock().unwrap().is_empty());
+
+        assert!(registry
+            .start_prompt_run("session", "run".into(), CancellationToken::new())
+            .is_ok());
+        assert!(!registry.remove_agent_run("session", "other"));
+        assert!(registry.remove_agent_run("session", "run"));
+        assert!(registry.start_live("session"));
+        registry.finish_live("session");
+        let session = || "session".to_string();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (session(), Some("run".to_string())),
+                (session(), Some("run".to_string())),
+                (session(), None),
+                (session(), None),
+            ]
+        );
     }
 }

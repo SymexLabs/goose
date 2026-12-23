@@ -54,6 +54,22 @@ use std::path::PathBuf;
 pub(crate) const GOOSE_SERVER_SECRET_KEY_ENV: &str = "GOOSE_SERVER__SECRET_KEY";
 
 #[cfg(feature = "acp-http")]
+static SERVER_SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Takes the server secret out of the environment, where every process the agent starts
+/// would inherit it and could approve its own requests. Call before starting any thread.
+#[cfg(feature = "acp-http")]
+pub fn take_server_secret() {
+    if let Ok(secret) = std::env::var(GOOSE_SERVER_SECRET_KEY_ENV) {
+        std::env::remove_var(GOOSE_SERVER_SECRET_KEY_ENV);
+        let secret = secret.trim();
+        if !secret.is_empty() {
+            let _ = SERVER_SECRET.set(secret.to_string());
+        }
+    }
+}
+
+#[cfg(feature = "acp-http")]
 pub(crate) fn generate_serve_secret_key() -> String {
     use rand::distr::{Alphanumeric, SampleString};
 
@@ -1006,6 +1022,30 @@ enum Command {
         )]
         tui: bool,
 
+        /// Run the session in the background daemon
+        #[cfg(feature = "acp-http")]
+        #[arg(
+            long,
+            help = "Run the session in the background daemon, so it continues when you leave",
+            long_help = "Run the session in the background daemon, which is started if necessary. Leaving the terminal UI detaches from the session; a run continues, and --resume shows what happened and follows it live. Requires --tui, or GOOSE_CLI_TUI=true.",
+            conflicts_with_all = [
+                "fork",
+                "edit",
+                "system",
+                "debug",
+                "max_tool_repetitions",
+                "max_turns",
+                "container",
+                "extensions",
+                "streamable_http_extensions",
+                "builtins",
+                "no_profile",
+                "provider",
+                "model",
+            ]
+        )]
+        daemon: bool,
+
         /// Additional system prompt to customize agent behavior
         #[arg(
             long = "system",
@@ -1797,10 +1837,7 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
         session_cwd: None,
         enable_scheduler,
     }));
-    let env_secret = std::env::var(GOOSE_SERVER_SECRET_KEY_ENV)
-        .ok()
-        .map(|secret| secret.trim().to_string())
-        .filter(|secret| !secret.is_empty());
+    let env_secret = SERVER_SECRET.get().cloned();
     let require_token = env_secret.is_some();
     if !require_token && !dangerously_unauthenticated {
         anyhow::bail!(
@@ -2012,10 +2049,37 @@ struct InteractiveSessionArgs {
     edit: bool,
     history: bool,
     tui: bool,
+    #[cfg(feature = "acp-http")]
+    daemon: bool,
     system: Option<String>,
     session_opts: SessionOptions,
     extension_opts: ExtensionOptions,
     model_opts: ModelOptions,
+}
+
+/// The daemon runs the agent; this process only shows it.
+#[cfg(feature = "acp-http")]
+async fn handle_daemon_session(identifier: Option<Identifier>, resume: bool) -> Result<()> {
+    use crate::commands::daemon::client::DaemonClient;
+    use goose::daemon::protocol::CreateSession;
+
+    let resumed = if resume {
+        get_or_create_session_id(identifier.clone(), true, false, GooseMode::default()).await?
+    } else {
+        None
+    };
+    let client = DaemonClient::ensure_running().await?;
+    let session = match resumed {
+        Some(session_id) => client.session(&session_id).await?,
+        None => {
+            let request = CreateSession {
+                working_dir: std::env::current_dir()?,
+                name: identifier.and_then(|identifier| identifier.name),
+            };
+            client.create_session(&request).await?
+        }
+    };
+    crate::session::tui::run_remote(client, session).await
 }
 
 async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> {
@@ -2026,12 +2090,20 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         edit,
         history,
         tui,
+        #[cfg(feature = "acp-http")]
+        daemon,
         system,
         session_opts,
         extension_opts,
         model_opts,
     } = args;
     let tui = crate::session::tui::enabled(tui)?;
+    #[cfg(feature = "acp-http")]
+    if daemon && !tui {
+        anyhow::bail!(
+            "--daemon needs the full terminal UI: add --tui, or set GOOSE_CLI_TUI=true, in an interactive terminal"
+        );
+    }
     #[cfg(feature = "telemetry")]
     if get_telemetry_choice().is_none() {
         configure_telemetry_consent_dialog()?;
@@ -2062,6 +2134,11 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
             eprintln!("Error: --session-id can only be used with --resume flag");
             std::process::exit(1);
         }
+    }
+
+    #[cfg(feature = "acp-http")]
+    if daemon {
+        return handle_daemon_session(identifier, resume).await;
     }
 
     let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
@@ -2978,6 +3055,8 @@ pub async fn cli() -> anyhow::Result<()> {
             edit,
             history,
             tui,
+            #[cfg(feature = "acp-http")]
+            daemon,
             system,
             session_opts,
             extension_opts,
@@ -2990,6 +3069,8 @@ pub async fn cli() -> anyhow::Result<()> {
                 edit,
                 history,
                 tui,
+                #[cfg(feature = "acp-http")]
+                daemon,
                 system,
                 session_opts,
                 extension_opts,
@@ -3186,6 +3267,40 @@ mod tests {
                 assert_eq!(model_opts.model.as_deref(), Some("gpt-5.4"));
             }
             _ => panic!("expected session command"),
+        }
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[test]
+    fn session_daemon_refuses_what_only_a_local_agent_can_honour() {
+        let parse = |options: &[&str]| {
+            let command = ["goose", "session", "--tui", "--daemon", "--resume"];
+            Cli::try_parse_from(command.iter().chain(options)).map(|_| ())
+        };
+        parse(&["--session-id", "20251108_1"]).unwrap();
+        parse(&["--name", "docs"]).unwrap();
+
+        for options in [
+            &["--fork"][..],
+            &["--edit"],
+            &["--provider", "openai"],
+            &["--model", "gpt-5.4"],
+            &["--system", "text"],
+            &["--debug"],
+            &["--max-turns", "3"],
+            &["--max-tool-repetitions", "3"],
+            &["--container", "id"],
+            &["--no-profile"],
+            &["--with-builtin", "developer"],
+            &["--with-extension", "command"],
+            &["--with-streamable-http-extension", "http://localhost"],
+        ] {
+            let error = parse(options).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{options:?}"
+            );
         }
     }
 

@@ -48,7 +48,7 @@ impl AcpServer {
         self.services().await.map(|_| ())
     }
 
-    async fn services(&self) -> Result<Arc<StateMachineServices>> {
+    pub(crate) async fn services(&self) -> Result<Arc<StateMachineServices>> {
         self.services
             .get_or_try_init(|| async {
                 let session_manager = Arc::new(SessionManager::new(self.data_dir.clone()));

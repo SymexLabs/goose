@@ -19,6 +19,8 @@ use goose_mcp::{AutoVisualiserRouter, ComputerControllerServer, MemoryServer, Tu
 #[cfg(feature = "telemetry")]
 use crate::commands::configure::configure_telemetry_consent_dialog;
 use crate::commands::configure::{configure_provider_dialog, handle_configure};
+#[cfg(feature = "acp-http")]
+use crate::commands::daemon::{handle_daemon_command, DaemonCommand};
 use crate::commands::info::handle_info;
 use crate::commands::plugin::{handle_plugin_install, handle_plugin_update};
 use crate::commands::recipe::{handle_deeplink, handle_list, handle_open, handle_validate};
@@ -44,13 +46,15 @@ use crate::session::{
 use goose::agents::Container;
 use goose::session::session_manager::SessionType;
 use goose::session::SessionManager;
+#[cfg(feature = "acp-http")]
+use std::future::{Future, IntoFuture};
 use std::io::Read;
 use std::path::PathBuf;
 #[cfg(feature = "acp-http")]
-const GOOSE_SERVER_SECRET_KEY_ENV: &str = "GOOSE_SERVER__SECRET_KEY";
+pub(crate) const GOOSE_SERVER_SECRET_KEY_ENV: &str = "GOOSE_SERVER__SECRET_KEY";
 
 #[cfg(feature = "acp-http")]
-fn generate_serve_secret_key() -> String {
+pub(crate) fn generate_serve_secret_key() -> String {
     use rand::distr::{Alphanumeric, SampleString};
 
     format!(
@@ -881,6 +885,14 @@ enum Command {
         command: RoamCommand,
     },
 
+    /// Run sessions in a background process that outlives this terminal
+    #[cfg(feature = "acp-http")]
+    #[command(about = "Run sessions in a background process that outlives this terminal")]
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+
     /// Start ACP server over HTTP and WebSocket
     #[cfg(feature = "acp-http")]
     #[command(about = "Start ACP server over HTTP and WebSocket")]
@@ -1340,6 +1352,8 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
         #[cfg(feature = "roaming")]
         Some(Command::Roam { .. }) => "roam",
         #[cfg(feature = "acp-http")]
+        Some(Command::Daemon { .. }) => "daemon",
+        #[cfg(feature = "acp-http")]
         Some(Command::Serve { .. }) => "serve",
         Some(Command::Session { .. }) => "session",
         Some(Command::Run { .. }) => "run",
@@ -1708,12 +1722,39 @@ async fn start_roam_share(
     Ok(node)
 }
 
+/// How long remaining connections may take to finish once the daemon has shut down. ACP
+/// clients keep theirs open indefinitely.
+#[cfg(feature = "acp-http")]
+const CONNECTION_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Runs `server` until `shutdown`, then lets the daemon end its runs and event streams.
+/// `server` must stop accepting connections on `shutdown` by itself.
+#[cfg(feature = "acp-http")]
+async fn serve_until_shutdown(
+    server: impl Future<Output = std::io::Result<()>> + Send + 'static,
+    hub: &goose::daemon::DaemonHub,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    // A task, so the server keeps draining connections while the hub shuts down.
+    let mut server = tokio::spawn(server);
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {}
+        result = &mut server => return Ok(result??),
+    }
+    hub.shutdown().await;
+    if let Ok(result) = tokio::time::timeout(CONNECTION_GRACE, server).await {
+        result??;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "acp-http")]
 async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
     use axum::http::HeaderValue;
     use goose::acp::server::AcpBuiltinSelection;
     use goose::acp::server_factory::{AcpServer, AcpServerFactoryConfig};
-    use goose::acp::transport::create_router;
+    use goose::acp::transport::{create_serve_router, ServeRouter};
     use goose::config::paths::Paths;
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -1793,12 +1834,22 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
     } else {
         None
     };
-    let router = create_router(
+    let ServeRouter {
+        router,
+        hub,
+        shutdown,
+    } = create_serve_router(
         server,
         secret_key,
         require_token,
         additional_allowed_origins,
     );
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    let signalled = shutdown.clone();
+    tokio::spawn(async move {
+        crate::signal::shutdown_signal().await;
+        signalled.cancel();
+    });
 
     let config = Config::global();
     let tls_cert_path =
@@ -1822,14 +1873,19 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
             info!("Starting ACP server on https://{}", addr);
 
             #[cfg(feature = "rustls-tls")]
-            axum_server::bind_rustls(addr, tls_setup.config)
-                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                .await?;
-
+            let tls_server = axum_server::bind_rustls(addr, tls_setup.config);
             #[cfg(feature = "native-tls")]
-            axum_server::bind_openssl(addr, tls_setup.config)
-                .serve(router.into_make_service_with_connect_info::<SocketAddr>())
-                .await?;
+            let tls_server = axum_server::bind_openssl(addr, tls_setup.config);
+
+            let handle = axum_server::Handle::<SocketAddr>::new();
+            let draining = handle.clone();
+            let stop = shutdown.clone();
+            tokio::spawn(async move {
+                stop.cancelled().await;
+                // `serve_until_shutdown` sets the deadline: it starts only after the runs ended.
+                draining.graceful_shutdown(None);
+            });
+            serve_until_shutdown(tls_server.handle(handle).serve(service), &hub, &shutdown).await?;
         }
 
         #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
@@ -1843,17 +1899,16 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
     } else {
         info!("Starting ACP server on http://{}", addr);
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await?;
+        let server = axum::serve(listener, service)
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .into_future();
+        serve_until_shutdown(server, &hub, &shutdown).await?;
     }
 
     #[cfg(feature = "roaming")]
     if let Some(slot) = roam_share {
         if let Some(node) = slot.write().await.take() {
-            let _ = node.shutdown().await;
+            let _ = tokio::time::timeout(CONNECTION_GRACE, node.shutdown()).await;
         }
     }
 
@@ -2879,6 +2934,8 @@ pub async fn cli() -> anyhow::Result<()> {
         }) => goose::acp::server::run(builtins, enable_scheduler).await,
         #[cfg(feature = "roaming")]
         Some(Command::Roam { command }) => handle_roam_command(command).await,
+        #[cfg(feature = "acp-http")]
+        Some(Command::Daemon { command }) => handle_daemon_command(command).await,
         #[cfg(feature = "acp-http")]
         Some(Command::Serve {
             host,

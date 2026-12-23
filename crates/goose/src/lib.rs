@@ -15,6 +15,8 @@ pub mod context_mgmt;
 pub mod conversation {
     pub use oi_kit_providers::conversation::*;
 }
+#[cfg(feature = "acp-http")]
+pub mod daemon;
 pub mod dictation;
 pub mod doctor;
 pub mod download_manager;

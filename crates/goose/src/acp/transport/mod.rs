@@ -10,13 +10,15 @@ use axum::{
     http::{header, HeaderName, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::Response,
-    routing::get,
+    routing::{get, post},
     Router,
 };
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::acp::server::LazyAcpConnection;
 use crate::acp::server_factory::AcpServer;
+use crate::daemon::{self, DaemonHub};
 
 // The upstream ACP HTTP server only supports exact origin allowlists for
 // WebSocket upgrades; Goose applies its richer loopback predicate before this.
@@ -210,6 +212,62 @@ fn create_acp_router_with_policy(
     acp_routes.layer(acp_cors_layer(policy))
 }
 
+/// CORS only hides responses from a foreign page; a simple POST would still be executed.
+/// Requests without an `Origin` do not come from a cross-origin page.
+async fn enforce_origin(
+    State(policy): State<AcpOriginPolicy>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if let Some(origin) = request.headers().get(header::ORIGIN) {
+        if !policy.origin_allowed(origin) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(next.run(request).await)
+}
+
+fn daemon_cors_layer(policy: AcpOriginPolicy) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin, _request_parts| {
+            policy.origin_allowed(origin)
+        }))
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static("x-secret-key"),
+            HeaderName::from_static("last-event-id"),
+        ])
+}
+
+fn create_daemon_router(
+    hub: Arc<DaemonHub>,
+    shutdown: CancellationToken,
+    policy: AcpOriginPolicy,
+    secret_key: Option<String>,
+) -> Router {
+    let mut routes = daemon::routes(hub)
+        .route(
+            "/v1/shutdown",
+            post(move || async move {
+                shutdown.cancel();
+                StatusCode::ACCEPTED
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            policy.clone(),
+            enforce_origin,
+        ));
+    if let Some(secret_key) = secret_key {
+        routes = routes.layer(axum::middleware::from_fn_with_state(
+            secret_key,
+            auth::check_acp_token,
+        ));
+    }
+    routes.layer(daemon_cors_layer(policy))
+}
+
 /// The bare ACP HTTP/WebSocket router (POST/GET/DELETE on `/acp`), without auth
 /// or goose-specific auxiliary routes.
 pub fn create_acp_router(server: Arc<AcpServer>) -> Router {
@@ -220,14 +278,39 @@ async fn health() -> &'static str {
     "ok"
 }
 
-/// The full standalone ACP server router used by `goose serve`: ACP transport,
-/// optional token auth, health/status endpoints, and the MCP app proxy.
+/// What `goose serve` runs. Once `shutdown` is cancelled, by the owner or by
+/// `POST /v1/shutdown`, the owner stops accepting connections and shuts down `hub`.
+pub struct ServeRouter {
+    pub router: Router,
+    pub hub: Arc<DaemonHub>,
+    pub shutdown: CancellationToken,
+}
+
+/// [`create_serve_router`] for embedders that end the server themselves:
+/// `POST /v1/shutdown` is accepted but has no effect.
 pub fn create_router(
     server: Arc<AcpServer>,
     secret_key: String,
     require_token: bool,
     additional_allowed_origins: Vec<HeaderValue>,
 ) -> Router {
+    create_serve_router(
+        server,
+        secret_key,
+        require_token,
+        additional_allowed_origins,
+    )
+    .router
+}
+
+/// The full standalone server router used by `goose serve`: ACP transport, the session
+/// daemon under `/v1`, optional token auth, health/status endpoints, and the MCP app proxy.
+pub fn create_serve_router(
+    server: Arc<AcpServer>,
+    secret_key: String,
+    require_token: bool,
+    additional_allowed_origins: Vec<HeaderValue>,
+) -> ServeRouter {
     let policy = if !additional_allowed_origins.is_empty() {
         AcpOriginPolicy::exact(additional_allowed_origins)
     } else if require_token {
@@ -235,8 +318,16 @@ pub fn create_router(
     } else {
         AcpOriginPolicy::loopback()
     };
-    let acp_routes =
-        create_acp_router_with_policy(server, policy, require_token.then_some(secret_key.clone()));
+    let required_token = require_token.then(|| secret_key.clone());
+    let hub = DaemonHub::new(server.clone());
+    let shutdown = CancellationToken::new();
+    let daemon_routes = create_daemon_router(
+        hub.clone(),
+        shutdown.clone(),
+        policy.clone(),
+        required_token.clone(),
+    );
+    let acp_routes = create_acp_router_with_policy(server, policy, required_token);
 
     let aux_routes = Router::new()
         .route("/health", get(health))
@@ -244,5 +335,9 @@ pub fn create_router(
         .merge(super::mcp_app_proxy::routes(secret_key))
         .layer(aux_cors_layer());
 
-    acp_routes.merge(aux_routes)
+    ServeRouter {
+        router: acp_routes.merge(daemon_routes).merge(aux_routes),
+        hub,
+        shutdown,
+    }
 }

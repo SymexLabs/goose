@@ -198,6 +198,27 @@ Starting with version 1.10.0, goose uses a SQLite database (`sessions.db`) inste
 Your existing sessions are automatically imported to the database. Legacy `.jsonl` files remain on disk but are no longer managed by goose.
 :::
 
+#### daemon <command>
+Run goose sessions in a background server, so they continue when you close the terminal. See the [server daemon guide](/docs/guides/goose-server-daemon).
+
+- **`start [--port <PORT>]`**: Start the daemon (default port: 3284)
+- **`status [--json]`**: Show whether it is running, and its sessions
+- **`run <prompt> [--session <id>] [--detach]`**: Send a prompt; `--detach` returns immediately
+- **`attach <session>`**: Follow a session. Ctrl+C detaches and leaves the run going
+- **`approve <session> <request-id> [--always | --deny]`**: Answer a tool approval
+- **`cancel <session>`**: Stop the active run
+- **`logs [-n <lines>]`**: Show the end of the daemon log
+- **`stop`**: Stop the daemon and its runs
+
+**Usage:**
+```bash
+goose daemon start
+goose daemon run --detach "update the changelog"
+goose daemon attach 20251108_1
+```
+
+---
+
 #### session [options]
 Start or resume interactive chat sessions.
 
@@ -687,6 +708,8 @@ GOOSE_DISABLE_KEYRING=1 OPENAI_API_KEY='...' goose acp
 
 #### serve [options]
 Start goose as an Agent Client Protocol (ACP) server over HTTP and WebSocket.
+
+It also serves an HTTP and SSE API for runs that continue when clients disconnect. See [goose Server Daemon](/docs/guides/goose-server-daemon).
 
 **Options:**
 - **`--host <HOST>`**: Host to bind to. Defaults to `127.0.0.1`

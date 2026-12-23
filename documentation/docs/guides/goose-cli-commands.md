@@ -203,7 +203,10 @@ Run goose sessions in a background server, so they continue when you close the t
 
 - **`start [--port <PORT>]`**: Start the daemon (default port: 3284)
 - **`status [--json]`**: Show whether it is running, and its sessions
-- **`run <prompt> [--session <id>] [--detach]`**: Send a prompt; `--detach` returns immediately
+- **`connect <TARGET>`**: Use the daemon of another machine, such as `me@server` over SSH or an `https://` URL
+- **`disconnect`**: Use the daemon of this machine again
+- **`sessions`**: List the saved sessions on the daemon's machine
+- **`run <prompt> [--session <id>] [--dir <path>] [--detach]`**: Send a prompt; `--detach` returns immediately
 - **`attach <session>`**: Follow a session. Ctrl+C detaches and leaves the run going
 - **`approve <session> <request-id> [--always | --deny]`**: Answer a tool approval
 - **`cancel <session>`**: Stop the active run
@@ -231,7 +234,7 @@ Start or resume interactive chat sessions.
 - **`--fork`**: Create a new duplicate session with copied history. Must be used with `--resume`. Provide `--name` or `--session-id` to fork a specific session. Otherwise, forks the most recent session.
 - **`--history`**: Show previous messages when resuming a session
 - **`--tui`**: Use the full terminal UI, with a persistent input box, live tool status, and inline approval dialogs. Set `GOOSE_CLI_TUI` to `true` to make it the default. Type `/help` inside it for commands and shortcuts.
-- **`--daemon`**: Run the session in the [background daemon](#daemon-command), which is started if necessary. Needs `--tui` (or `GOOSE_CLI_TUI=true`). `Ctrl+D` and `/exit` detach and leave a run going; open the session again with `--resume` to see what happened and continue live. Cannot be combined with `--fork`, `--edit`, `--debug`, or the options that choose extensions, provider, model, system prompt, limits, or container.
+- **`--daemon`**: Run the session in the [background daemon](#daemon-command), which is started if necessary, or in the daemon of another machine after `goose daemon connect`. Uses the full terminal UI. `--dir <path>` chooses the directory of a new session, on the daemon's machine. `Ctrl+D` and `/exit` detach and leave a run going; open the session again with `--resume` to see what happened and continue live. Cannot be combined with `--fork`, `--edit`, `--debug`, or the options that choose extensions, provider, model, system prompt, limits, or container.
 - **`--container <container_id>`**: Run extensions inside a [Docker container](/docs/tutorials/goose-in-docker#running-extensions-in-docker-containers).
 - **`--debug`**: Enable debug mode to output complete tool responses, detailed parameter values, and full file paths
 - **`--max-tool-repetitions <NUMBER>`**: Set the maximum number of times the same tool can be called consecutively with identical parameters. Helps prevent infinite loops.
@@ -248,8 +251,8 @@ Start or resume interactive chat sessions.
 goose session -n my-project
 
 # Start a session that keeps working when you leave it, and return to it
-goose session --tui --daemon -n my-project
-goose session --tui --daemon --resume -n my-project
+goose session --daemon -n my-project
+goose session --daemon --resume -n my-project
 
 # Resume a previous session
 goose session --resume -n my-project

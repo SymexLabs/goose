@@ -1,10 +1,11 @@
 pub(crate) mod client;
+mod remote;
 
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anstream::adapter::strip_str;
@@ -15,7 +16,7 @@ use goose::conversation::message::{
     ActionRequiredData, Message, MessageContent, SystemNotificationType, ToolNameParts,
 };
 use goose::conversation::Conversation;
-use goose::daemon::protocol::{Command, CreateSession, Event, EventId, RunOutcome};
+use goose::daemon::protocol::{Command, CreateSession, Event, EventId, RunOutcome, SessionInfo};
 use goose::permission::Permission;
 use reqwest::Method;
 use rmcp::model::{JsonObject, Role};
@@ -40,8 +41,27 @@ pub enum DaemonCommand {
         port: u16,
     },
 
-    /// Stop the daemon and every run in it
+    /// Stop the daemon on this machine and every run in it
     Stop,
+
+    /// Use the daemon of another machine from now on
+    #[command(
+        long_about = "Use the daemon of another machine from now on, with `goose session --daemon` and the run, attach, cancel, approve, sessions and status commands. TARGET is an SSH destination such as `me@server`, where goose must be installed and which must accept your SSH key, or the https:// URL of a `goose serve`, whose secret is read from GOOSE_DAEMON_SECRET or asked for."
+    )]
+    Connect { target: String },
+
+    /// Use the daemon of this machine again
+    Disconnect,
+
+    /// List the saved sessions on the daemon's machine
+    Sessions,
+
+    /// Print what another machine needs to connect
+    #[command(hide = true)]
+    Connection {
+        #[arg(long, help = "Start the daemon if it is not running")]
+        start: bool,
+    },
 
     /// Show whether the daemon is running, and its sessions
     Status {
@@ -65,6 +85,14 @@ pub enum DaemonCommand {
             help = "Continue this session instead of creating one in the current directory"
         )]
         session: Option<String>,
+
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "session",
+            help = "Directory for the new session, on the daemon's machine"
+        )]
+        dir: Option<PathBuf>,
 
         #[arg(long, help = "Return at once instead of following the run")]
         detach: bool,
@@ -103,13 +131,18 @@ pub async fn handle_daemon_command(command: DaemonCommand) -> Result<()> {
     match command {
         DaemonCommand::Start { port } => start(&dir, port).await,
         DaemonCommand::Stop => stop(&dir).await,
+        DaemonCommand::Connect { target } => remote::connect(&dir, &target).await,
+        DaemonCommand::Disconnect => remote::disconnect(&dir),
+        DaemonCommand::Sessions => sessions(&dir).await,
+        DaemonCommand::Connection { start } => connection(&dir, start).await,
         DaemonCommand::Status { json } => status(&dir, json).await,
         DaemonCommand::Logs { lines } => logs(&dir, lines),
         DaemonCommand::Run {
             prompt,
             session,
+            dir: working_dir,
             detach,
-        } => run(&dir, prompt, session, detach).await,
+        } => run(&dir, prompt, session, working_dir, detach).await,
         DaemonCommand::Attach { session, after } => attach(&dir, session, after).await,
         DaemonCommand::Cancel { session } => cancel(&dir, &session).await,
         DaemonCommand::Approve {
@@ -139,18 +172,18 @@ pub async fn handle_daemon_command(command: DaemonCommand) -> Result<()> {
 
 async fn start(dir: &StateDir, port: u16) -> Result<()> {
     match launch(dir, port).await? {
-        Launch::AlreadyRunning(client) => {
+        Launch::AlreadyRunning(client, state) => {
             println!(
                 "The goose daemon is already running (pid {}, port {}).",
-                client.state.pid, client.state.port
+                state.pid, state.port
             );
             if let Some(notice) = client.version_notice() {
                 println!("{notice}");
             }
         }
-        Launch::Started(client) => println!(
+        Launch::Started(_, state) => println!(
             "The goose daemon is running (pid {}, port {}).",
-            client.state.pid, client.state.port
+            state.pid, state.port
         ),
     }
     Ok(())
@@ -168,8 +201,7 @@ async fn stop(dir: &StateDir) -> Result<()> {
             println!("The goose daemon is not running.");
         }
         Daemon::Unresponsive(state) => bail!(unresponsive_message(&state)),
-        Daemon::Running(client) => {
-            let pid = client.state.pid;
+        Daemon::Running(client, DaemonState { pid, .. }) => {
             let accepted = client
                 .request(Method::POST, "/v1/shutdown")
                 .timeout(SHUTDOWN_TIMEOUT)
@@ -200,7 +232,71 @@ async fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
     true
 }
 
+/// Also starts nothing twice: `launch` finds a daemon that runs already.
+async fn connection(dir: &StateDir, start: bool) -> Result<()> {
+    let state = if start {
+        match launch(dir, DEFAULT_PORT).await? {
+            Launch::AlreadyRunning(_, state) | Launch::Started(_, state) => state,
+        }
+    } else {
+        match inspect(dir).await? {
+            Daemon::Running(_, state) => state,
+            Daemon::Unresponsive(state) => bail!(unresponsive_message(&state)),
+            Daemon::Absent => bail!("The goose daemon is not running."),
+        }
+    };
+    println!("{}", serde_json::to_string(&state)?);
+    Ok(())
+}
+
+async fn sessions(dir: &StateDir) -> Result<()> {
+    let sessions = connect(dir).await?.stored_sessions().await?;
+    if sessions.is_empty() {
+        println!("No sessions.");
+    }
+    print_sessions(&sessions);
+    Ok(())
+}
+
+fn print_sessions(sessions: &[SessionInfo]) {
+    for session in sessions {
+        let run = match &session.active_run_id {
+            Some(run_id) => format!("running {run_id}"),
+            None => "idle".to_string(),
+        };
+        println!(
+            "  {}  {}  {}  {}",
+            session.id,
+            run,
+            sanitize_line(&session.name),
+            session.working_dir.display()
+        );
+    }
+}
+
+async fn remote_status(client: &DaemonClient, name: &str, json: bool) -> Result<()> {
+    let sessions = client.sessions().await?;
+    if json {
+        let status = serde_json::json!({
+            "running": true,
+            "responding": true,
+            "remote": name,
+            "sessions": sessions,
+        });
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+    println!("Connected to the goose daemon on {name}.");
+    print_sessions(&sessions);
+    Ok(())
+}
+
 async fn status(dir: &StateDir, json: bool) -> Result<()> {
+    if dir.remote()?.is_some() {
+        let client = connect(dir).await?;
+        let name = client.remote_name().unwrap_or_default();
+        return remote_status(&client, &name, json).await;
+    }
     let mut daemon = inspect(dir).await?;
     if matches!(daemon, Daemon::Absent) && dir.load()?.is_some() {
         // A concurrent start may have replaced the state since it was inspected.
@@ -221,13 +317,13 @@ async fn status(dir: &StateDir, json: bool) -> Result<()> {
                 "port": state.port,
                 "version": state.version,
             }),
-            Daemon::Running(client) => {
+            Daemon::Running(client, state) => {
                 let mut status = serde_json::json!({
                     "running": true,
                     "responding": true,
-                    "pid": client.state.pid,
-                    "port": client.state.port,
-                    "version": client.state.version,
+                    "pid": state.pid,
+                    "port": state.port,
+                    "version": state.version,
                 });
                 match client.sessions().await {
                     Ok(sessions) => status["sessions"] = serde_json::to_value(sessions)?,
@@ -243,10 +339,12 @@ async fn status(dir: &StateDir, json: bool) -> Result<()> {
     match daemon {
         Daemon::Absent => println!("The goose daemon is not running."),
         Daemon::Unresponsive(state) => println!("{}", unresponsive_message(&state)),
-        Daemon::Running(client) => {
-            let DaemonState {
+        Daemon::Running(
+            client,
+            DaemonState {
                 pid, port, version, ..
-            } = &client.state;
+            },
+        ) => {
             println!("The goose daemon is running (pid {pid}, port {port}, version {version}).");
             let sessions = match client.sessions().await {
                 Ok(sessions) => sessions,
@@ -258,19 +356,7 @@ async fn status(dir: &StateDir, json: bool) -> Result<()> {
             if sessions.is_empty() {
                 println!("No sessions.");
             }
-            for session in sessions {
-                let run = match &session.active_run_id {
-                    Some(run_id) => format!("running {run_id}"),
-                    None => "idle".to_string(),
-                };
-                println!(
-                    "  {}  {}  {}  {}",
-                    session.id,
-                    run,
-                    sanitize_line(&session.name),
-                    session.working_dir.display()
-                );
-            }
+            print_sessions(&sessions);
         }
     }
     Ok(())
@@ -286,13 +372,19 @@ fn logs(dir: &StateDir, lines: usize) -> Result<()> {
     Ok(())
 }
 
-async fn run(dir: &StateDir, prompt: String, session: Option<String>, detach: bool) -> Result<()> {
+async fn run(
+    dir: &StateDir,
+    prompt: String,
+    session: Option<String>,
+    working_dir: Option<PathBuf>,
+    detach: bool,
+) -> Result<()> {
     let client = connect(dir).await?;
     let session_id = match session {
         Some(session_id) => session_id,
         None => {
             let request = CreateSession {
-                working_dir: std::env::current_dir()?,
+                working_dir: client.working_dir(working_dir)?,
                 name: None,
             };
             client.create_session(&request).await?.id
@@ -354,8 +446,11 @@ async fn cancel(dir: &StateDir, session_id: &str) -> Result<()> {
 }
 
 async fn connect(dir: &StateDir) -> Result<DaemonClient> {
+    if let Some(target) = dir.remote()? {
+        return remote::open(&target).await;
+    }
     match inspect(dir).await? {
-        Daemon::Running(client) => Ok(client),
+        Daemon::Running(client, _) => Ok(client),
         Daemon::Unresponsive(state) => bail!(unresponsive_message(&state)),
         Daemon::Absent => {
             bail!("The goose daemon is not running. Start it with `goose daemon start`.")

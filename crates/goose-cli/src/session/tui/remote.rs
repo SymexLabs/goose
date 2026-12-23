@@ -85,10 +85,13 @@ const UNAVAILABLE_COMMANDS: [&str; 4] = ["extension", "builtin", "prompt", "prom
 pub async fn run_remote(client: DaemonClient, session: SessionInfo) -> Result<()> {
     let settings = client.settings(&session.id).await?;
     let version_notice = client.version_notice();
+    let connected = client
+        .remote_name()
+        .map(|name| format!("Connected to goose on {name}"));
     let events = EventSource::connect(client, session.id.clone(), String::new()).await?;
 
     let mut remote = Remote::new(session, settings, events)?;
-    if let Some(notice) = version_notice {
+    for notice in connected.into_iter().chain(version_notice) {
         remote.app.show_notice(&notice);
     }
     program_status::enable(true);
@@ -1195,6 +1198,9 @@ impl Remote {
                     names.join(", ")
                 ));
             }
+            "skills" if self.client().remote_name().is_some() => self
+                .app
+                .show_error("Skills are on the other machine. Ask goose which ones it has."),
             "skills" => {
                 let lines = skill_lines(&self.working_dir, width);
                 self.app.screen.commit(lines);
@@ -1304,6 +1310,10 @@ impl Remote {
     }
 
     async fn edit(&mut self, prefill: Option<&str>) -> Result<Option<String>> {
+        // The session store of this machine does not have the session of another one.
+        if self.client().remote_name().is_some() {
+            return self.app.edit(&[], prefill);
+        }
         let session = SessionManager::instance()
             .get_session(&self.session_id, true)
             .await;
@@ -1362,7 +1372,7 @@ impl From<SessionSettings> for Status {
 
 fn return_command(session_id: &str) -> String {
     format!(
-        "goose session --tui --daemon --resume --session-id {}",
+        "goose session --daemon --resume --session-id {}",
         quote(session_id)
     )
 }

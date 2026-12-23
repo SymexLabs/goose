@@ -21,12 +21,32 @@ goose serve
 
 The server listens on `http://127.0.0.1:3284` by default. See [`goose serve`](/docs/guides/goose-cli-commands#serve-options) for all options.
 
+## Use goose from Another Machine
+
+goose on your computer can drive the daemon on a server. The agent, its files, and its provider keys stay on the server.
+
+```bash
+goose daemon connect me@server
+goose session --daemon --dir ~/my-project   # a directory on the server
+goose session --daemon --resume             # continue the latest session
+goose daemon run --detach "update the changelog"
+goose daemon disconnect                     # use this machine's daemon again
+```
+
+`connect` needs goose on both machines and an SSH key that works without a password. It starts the daemon on the server if necessary, and goose opens an SSH tunnel whenever it talks to it, so no port has to be open except SSH. When the connection drops, goose reconnects and shows what it missed.
+
+To connect without SSH, serve goose over HTTPS and pass its URL. The secret key is read from `GOOSE_DAEMON_SECRET`, or asked for:
+
+```bash
+goose daemon connect https://goose.example.com
+```
+
 ## Endpoints
 
 | Request | Response |
 |---------|----------|
 | `POST /v1/sessions` | `201` with the new session |
-| `GET /v1/sessions` | Sessions this server process has events for |
+| `GET /v1/sessions` | Sessions this server process has events for; with `?stored=true`, the saved sessions, latest first |
 | `GET /v1/sessions/{id}` | One session, including its `active_run_id` |
 | `GET /v1/sessions/{id}/settings` | Provider, model, mode, and context usage |
 | `PATCH /v1/sessions/{id}/settings` | The settings after the change |
@@ -38,7 +58,7 @@ Requests with a body must use `Content-Type: application/json` and may be up to 
 
 ### Create a Session
 
-`working_dir` is a path on the server. `name` is optional.
+`working_dir` is an absolute path on the server, or starts with `~`. `name` is optional.
 
 ```bash
 curl http://127.0.0.1:3284/v1/sessions \

@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -20,20 +21,25 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
+use super::remote::{self, Remote, RemoteTarget};
 use super::{sanitize, tail};
 use crate::cli::{generate_serve_secret_key, GOOSE_SERVER_SECRET_KEY_ENV};
 
 pub(super) const DEFAULT_PORT: u16 = 3284;
 pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const START_TIMEOUT: Duration = Duration::from_secs(20);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The daemon sends something at least every 15 seconds. A connection that went silent, for
+/// instance while this machine slept, would otherwise never be noticed.
+const READ_TIMEOUT: Duration = Duration::from_secs(45);
 const MIN_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 const STARTUP_LOG_LINES: usize = 30;
 
 pub(super) enum Launch {
-    AlreadyRunning(DaemonClient),
-    Started(DaemonClient),
+    AlreadyRunning(DaemonClient, DaemonState),
+    Started(DaemonClient, DaemonState),
 }
 
 pub(super) async fn launch(dir: &StateDir, port: u16) -> Result<Launch> {
@@ -43,7 +49,7 @@ pub(super) async fn launch(dir: &StateDir, port: u16) -> Result<Launch> {
     let _lock = dir.lock()?;
 
     match inspect(dir).await? {
-        Daemon::Running(client) => return Ok(Launch::AlreadyRunning(client)),
+        Daemon::Running(client, state) => return Ok(Launch::AlreadyRunning(client, state)),
         Daemon::Unresponsive(state) => bail!(unresponsive_message(&state)),
         Daemon::Absent => {}
     }
@@ -58,11 +64,11 @@ pub(super) async fn launch(dir: &StateDir, port: u16) -> Result<Launch> {
     };
 
     let started = match dir.save(&state) {
-        Ok(()) => wait_until_ready(dir, state, &mut child).await,
+        Ok(()) => wait_until_ready(dir, &state, &mut child).await,
         Err(error) => Err(error),
     };
     match started {
-        Ok(client) => Ok(Launch::Started(client)),
+        Ok(client) => Ok(Launch::Started(client, state)),
         Err(error) => {
             child.kill()?;
             child.wait()?;
@@ -127,10 +133,10 @@ fn spawn_server(dir: &StateDir, port: u16, secret: &str) -> Result<Child> {
 
 async fn wait_until_ready(
     dir: &StateDir,
-    state: DaemonState,
+    state: &DaemonState,
     child: &mut Child,
 ) -> Result<DaemonClient> {
-    let client = DaemonClient::new(dir, state)?;
+    let client = DaemonClient::local(dir, state)?;
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -160,7 +166,7 @@ pub(super) fn unresponsive_message(state: &DaemonState) -> String {
 pub(super) struct DaemonState {
     pub(super) pid: u32,
     pub(super) port: u16,
-    secret: String,
+    pub(super) secret: String,
     pub(super) version: String,
 }
 
@@ -196,32 +202,42 @@ impl StateDir {
     }
 
     pub(super) fn load(&self) -> Result<Option<DaemonState>> {
-        let path = self.state_path();
-        let json = match std::fs::read(&path) {
-            Ok(json) => json,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot read {}", path.display()))
-            }
-        };
-        serde_json::from_slice(&json)
-            .map(Some)
-            .with_context(|| format!("{} is damaged", path.display()))
+        read_json_file(self.state_path())
     }
 
     fn save(&self, state: &DaemonState) -> Result<()> {
+        self.write_private(self.state_path(), state)
+    }
+
+    fn write_private(&self, path: PathBuf, value: &impl Serialize) -> Result<()> {
         // Temporary files are created with mode 0600, and the rename keeps it.
         let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
-        serde_json::to_writer_pretty(&mut file, state)?;
-        file.persist(self.state_path())?;
+        serde_json::to_writer_pretty(&mut file, value)?;
+        file.persist(path)?;
         Ok(())
     }
 
+    fn remote_path(&self) -> PathBuf {
+        self.0.join("daemon-remote.json")
+    }
+
+    /// The daemon on another machine that this one is connected to.
+    pub(super) fn remote(&self) -> Result<Option<RemoteTarget>> {
+        read_json_file(self.remote_path())
+    }
+
+    pub(super) fn set_remote(&self, target: &RemoteTarget) -> Result<()> {
+        std::fs::create_dir_all(&self.0)
+            .with_context(|| format!("cannot create {}", self.0.display()))?;
+        self.write_private(self.remote_path(), target)
+    }
+
+    pub(super) fn clear_remote(&self) -> Result<()> {
+        remove_if_present(self.remote_path())
+    }
+
     pub(super) fn remove(&self) -> Result<()> {
-        match std::fs::remove_file(self.state_path()) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        }
+        remove_if_present(self.state_path())
     }
 
     fn was_just_started(&self) -> bool {
@@ -253,6 +269,24 @@ impl StateDir {
     }
 }
 
+fn read_json_file<T: DeserializeOwned>(path: PathBuf) -> Result<Option<T>> {
+    let json = match std::fs::read(&path) {
+        Ok(json) => json,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    serde_json::from_slice(&json)
+        .map(Some)
+        .with_context(|| format!("{} is damaged", path.display()))
+}
+
+fn remove_if_present(path: PathBuf) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn process_is_alive(pid: u32) -> bool {
     // SAFETY: signal 0 only checks that the process exists and may be signalled.
@@ -268,7 +302,7 @@ pub(super) fn process_is_alive(pid: u32) -> bool {
 }
 
 pub(super) enum Daemon {
-    Running(DaemonClient),
+    Running(DaemonClient, DaemonState),
     /// The process exists, but nothing proves or disproves that it is the daemon.
     Unresponsive(DaemonState),
     Absent,
@@ -281,17 +315,17 @@ pub(super) async fn inspect(dir: &StateDir) -> Result<Daemon> {
     if !process_is_alive(state.pid) {
         return Ok(Daemon::Absent);
     }
-    let client = DaemonClient::new(dir, state)?;
+    let client = DaemonClient::local(dir, &state)?;
     Ok(match client.probe().await {
-        Probe::Ours => Daemon::Running(client),
-        Probe::NoAnswer => Daemon::Unresponsive(client.state),
+        Probe::Ours => Daemon::Running(client, state),
+        Probe::NoAnswer => Daemon::Unresponsive(state),
         // A daemon that is still loading does not listen yet.
-        Probe::NotOurs if dir.was_just_started() => Daemon::Unresponsive(client.state),
+        Probe::NotOurs if dir.was_just_started() => Daemon::Unresponsive(state),
         Probe::NotOurs => Daemon::Absent,
     })
 }
 
-enum Probe {
+pub(super) enum Probe {
     Ours,
     NotOurs,
     NoAnswer,
@@ -300,69 +334,134 @@ enum Probe {
 #[derive(Clone)]
 pub struct DaemonClient {
     http: reqwest::Client,
-    dir: StateDir,
-    pub(super) state: DaemonState,
+    base_url: String,
+    secret: String,
+    /// Unknown for a daemon reached by its URL.
+    version: Option<String>,
+    timeout: Duration,
+    origin: Origin,
+}
+
+/// Where to look for the daemon again after losing it.
+#[derive(Clone)]
+enum Origin {
+    Local(StateDir),
+    Remote(Arc<Remote>),
 }
 
 impl DaemonClient {
-    fn new(dir: &StateDir, state: DaemonState) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(PROBE_TIMEOUT)
-            .build()?;
+    fn local(dir: &StateDir, state: &DaemonState) -> Result<Self> {
         Ok(Self {
-            http,
-            dir: dir.clone(),
-            state,
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(LOCAL_TIMEOUT)
+                .read_timeout(READ_TIMEOUT)
+                .build()?,
+            base_url: format!("http://127.0.0.1:{}", state.port),
+            secret: state.secret.clone(),
+            version: Some(state.version.clone()),
+            timeout: LOCAL_TIMEOUT,
+            origin: Origin::Local(dir.clone()),
         })
     }
 
+    pub(super) fn remote(
+        remote: Remote,
+        base_url: String,
+        secret: String,
+        version: Option<String>,
+    ) -> Result<Self> {
+        let mut http = reqwest::Client::builder()
+            .connect_timeout(REMOTE_TIMEOUT)
+            .read_timeout(READ_TIMEOUT);
+        if remote.uses_tunnel() {
+            http = http.no_proxy();
+        }
+        Ok(Self {
+            http: http.build()?,
+            base_url,
+            secret,
+            version,
+            timeout: REMOTE_TIMEOUT,
+            origin: Origin::Remote(Arc::new(remote)),
+        })
+    }
+
+    /// The daemon this machine is connected to, or else its own, started if necessary.
     pub async fn ensure_running() -> Result<Self> {
         let dir = StateDir::current();
-        if let Daemon::Running(client) = inspect(&dir).await? {
+        if let Some(target) = dir.remote()? {
+            return remote::open(&target).await;
+        }
+        if let Daemon::Running(client, _) = inspect(&dir).await? {
             return Ok(client);
         }
         match launch(&dir, DEFAULT_PORT).await? {
-            Launch::AlreadyRunning(client) | Launch::Started(client) => Ok(client),
+            Launch::AlreadyRunning(client, _) | Launch::Started(client, _) => Ok(client),
         }
+    }
+
+    /// The name of the other machine, when the daemon is not on this one.
+    pub fn remote_name(&self) -> Option<String> {
+        match &self.origin {
+            Origin::Local(_) => None,
+            Origin::Remote(remote) => Some(remote.target.to_string()),
+        }
+    }
+
+    /// The directory for a new session. Paths of this machine mean nothing to another one, so
+    /// there the default is the home directory.
+    pub fn working_dir(&self, requested: Option<PathBuf>) -> Result<PathBuf> {
+        Ok(match (&self.origin, requested) {
+            (Origin::Local(_), None) => std::env::current_dir()?,
+            (Origin::Local(_), Some(dir)) => std::path::absolute(dir)?,
+            (Origin::Remote(_), None) => PathBuf::from("~"),
+            (Origin::Remote(_), Some(dir)) => dir,
+        })
     }
 
     /// What to tell the user when the daemon is not of this program's version.
     pub fn version_notice(&self) -> Option<String> {
         let version = env!("CARGO_PKG_VERSION");
-        (self.state.version != version).then(|| {
-            format!(
-                "The goose daemon runs version {}; restart it with `goose daemon stop` and `goose daemon start` to use {version}.",
-                self.state.version
-            )
+        let running = self
+            .version
+            .as_ref()
+            .filter(|running| *running != version)?;
+        Some(match self.remote_name() {
+            Some(name) => format!(
+                "goose on {name} is version {running}, and this one is {version}. Update the older one if something does not work."
+            ),
+            None => format!(
+                "The goose daemon runs version {running}; restart it with `goose daemon stop` and `goose daemon start` to use {version}."
+            ),
         })
     }
 
     fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.state.port)
+        format!("{}{path}", self.base_url)
     }
 
     pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.http
             .request(method, self.url(path))
-            .header("X-Secret-Key", &self.state.secret)
+            .header("X-Secret-Key", &self.secret)
     }
 
     async fn is_healthy(&self) -> bool {
         self.http
             .get(self.url("/health"))
-            .timeout(PROBE_TIMEOUT)
+            .timeout(self.timeout)
             .send()
             .await
             .is_ok_and(|response| response.status().is_success())
     }
 
-    async fn probe(&self) -> Probe {
+    pub(super) async fn probe(&self) -> Probe {
         // A server that does not check the secret would accept ours too.
         let anonymous = self
             .http
             .get(self.url("/v1/sessions"))
-            .timeout(PROBE_TIMEOUT)
+            .timeout(self.timeout)
             .send()
             .await;
         match anonymous {
@@ -376,7 +475,7 @@ impl DaemonClient {
         // but the secret is checked first.
         let request = self
             .request(Method::PUT, "/v1/sessions")
-            .timeout(PROBE_TIMEOUT);
+            .timeout(self.timeout);
         match request.send().await {
             Ok(response) if response.status() == StatusCode::UNAUTHORIZED => Probe::NotOurs,
             Ok(_) => Probe::Ours,
@@ -387,9 +486,33 @@ impl DaemonClient {
     pub(super) async fn sessions(&self) -> Result<Vec<SessionInfo>> {
         read_json(
             self.request(Method::GET, "/v1/sessions")
-                .timeout(PROBE_TIMEOUT),
+                .timeout(self.timeout),
         )
         .await
+    }
+
+    /// The sessions saved on the daemon's machine, latest first.
+    pub async fn stored_sessions(&self) -> Result<Vec<SessionInfo>> {
+        read_json(self.request(Method::GET, "/v1/sessions?stored=true")).await
+    }
+
+    /// The session with that id or name, or the latest one.
+    pub async fn find_session(
+        &self,
+        session_id: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<SessionInfo> {
+        if let Some(session_id) = session_id {
+            return self.session(session_id).await;
+        }
+        self.stored_sessions()
+            .await?
+            .into_iter()
+            .find(|session| name.is_none_or(|name| session.name == name))
+            .ok_or_else(|| match name {
+                Some(name) => anyhow::anyhow!("No session named '{name}' found"),
+                None => anyhow::anyhow!("No sessions to resume"),
+            })
     }
 
     pub async fn create_session(&self, request: &CreateSession) -> Result<SessionInfo> {
@@ -691,19 +814,30 @@ fn reconnect(
 ) -> Connection {
     let wait = *delay;
     *delay = (wait * 2).min(MAX_RECONNECT_DELAY);
-    let dir = client.dir.clone();
+    let client = client.clone();
     let session_id = session_id.to_string();
     let last_id = last_id.to_string();
     Connection::Lost(Box::pin(async move {
         sleep(wait).await;
-        // Read again each time: a restarted daemon has another port and secret.
-        Ok(match inspect(&dir).await? {
-            Daemon::Running(client) => match client.events(&session_id, &last_id).await? {
-                Some(response) => Attempt::Connected(client, Box::new(response)),
-                None => Attempt::Failed,
+        let client = match &client.origin {
+            // Read again each time: a restarted daemon has another port and secret.
+            Origin::Local(dir) => match inspect(dir).await? {
+                Daemon::Running(client, _) => client,
+                Daemon::Unresponsive(_) => return Ok(Attempt::Failed),
+                Daemon::Absent => return Ok(Attempt::DaemonGone),
             },
-            Daemon::Unresponsive(_) => Attempt::Failed,
-            Daemon::Absent => Attempt::DaemonGone,
+            Origin::Remote(remote) => match client.probe().await {
+                Probe::Ours => client,
+                _ => match remote::reopen(&remote.target).await? {
+                    remote::Reopened::Client(client) => client,
+                    remote::Reopened::Unreachable => return Ok(Attempt::Failed),
+                    remote::Reopened::DaemonGone => return Ok(Attempt::DaemonGone),
+                },
+            },
+        };
+        Ok(match client.events(&session_id, &last_id).await? {
+            Some(response) => Attempt::Connected(client, Box::new(response)),
+            None => Attempt::Failed,
         })
     }))
 }
@@ -881,7 +1015,7 @@ mod tests {
         let (_temp, dir) = state_dir();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let client = DaemonClient::new(&dir, state(std::process::id(), port)).unwrap();
+        let client = DaemonClient::local(&dir, &state(std::process::id(), port)).unwrap();
 
         let connecting = tokio::spawn(EventSource::connect(
             client,

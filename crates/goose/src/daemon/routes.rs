@@ -102,10 +102,21 @@ async fn create_session(
     Ok((StatusCode::CREATED, Json(session)))
 }
 
+#[derive(Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    stored: bool,
+}
+
 async fn list_sessions(
     State(hub): State<Arc<DaemonHub>>,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<Vec<SessionInfo>>, ApiError> {
-    Ok(Json(hub.list_sessions().await?))
+    Ok(Json(if query.stored {
+        hub.stored_sessions().await?
+    } else {
+        hub.list_sessions().await?
+    }))
 }
 
 async fn get_session(

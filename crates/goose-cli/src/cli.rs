@@ -1027,7 +1027,7 @@ enum Command {
         #[arg(
             long,
             help = "Run the session in the background daemon, so it continues when you leave",
-            long_help = "Run the session in the background daemon, which is started if necessary. Leaving the terminal UI detaches from the session; a run continues, and --resume shows what happened and follows it live. Requires --tui, or GOOSE_CLI_TUI=true.",
+            long_help = "Run the session in the background daemon, which is started if necessary. After `goose daemon connect`, that is the daemon of the other machine. Leaving the terminal UI detaches from the session; a run continues, and --resume shows what happened and follows it live. Implies --tui.",
             conflicts_with_all = [
                 "fork",
                 "edit",
@@ -1045,6 +1045,17 @@ enum Command {
             ]
         )]
         daemon: bool,
+
+        /// Directory for a new daemon session, on the daemon's machine
+        #[cfg(feature = "acp-http")]
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "daemon",
+            conflicts_with = "resume",
+            help = "Directory for a new --daemon session, on the daemon's machine (default: the current directory, or the home directory on another machine)"
+        )]
+        dir: Option<PathBuf>,
 
         /// Additional system prompt to customize agent behavior
         #[arg(
@@ -2051,6 +2062,8 @@ struct InteractiveSessionArgs {
     tui: bool,
     #[cfg(feature = "acp-http")]
     daemon: bool,
+    #[cfg(feature = "acp-http")]
+    dir: Option<PathBuf>,
     system: Option<String>,
     session_opts: SessionOptions,
     extension_opts: ExtensionOptions,
@@ -2059,25 +2072,31 @@ struct InteractiveSessionArgs {
 
 /// The daemon runs the agent; this process only shows it.
 #[cfg(feature = "acp-http")]
-async fn handle_daemon_session(identifier: Option<Identifier>, resume: bool) -> Result<()> {
+async fn handle_daemon_session(
+    identifier: Option<Identifier>,
+    resume: bool,
+    dir: Option<PathBuf>,
+) -> Result<()> {
     use crate::commands::daemon::client::DaemonClient;
     use goose::daemon::protocol::CreateSession;
 
-    let resumed = if resume {
-        get_or_create_session_id(identifier.clone(), true, false, GooseMode::default()).await?
-    } else {
-        None
-    };
+    let (name, session_id, path) = identifier
+        .map(|identifier| (identifier.name, identifier.session_id, identifier.path))
+        .unwrap_or_default();
+    if path.is_some() {
+        anyhow::bail!("--path cannot be used with --daemon; use --session-id");
+    }
     let client = DaemonClient::ensure_running().await?;
-    let session = match resumed {
-        Some(session_id) => client.session(&session_id).await?,
-        None => {
-            let request = CreateSession {
-                working_dir: std::env::current_dir()?,
-                name: identifier.and_then(|identifier| identifier.name),
-            };
-            client.create_session(&request).await?
-        }
+    let session = if resume {
+        client
+            .find_session(session_id.as_deref(), name.as_deref())
+            .await?
+    } else {
+        let request = CreateSession {
+            working_dir: client.working_dir(dir)?,
+            name,
+        };
+        client.create_session(&request).await?
     };
     crate::session::tui::run_remote(client, session).await
 }
@@ -2092,18 +2111,16 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         tui,
         #[cfg(feature = "acp-http")]
         daemon,
+        #[cfg(feature = "acp-http")]
+        dir,
         system,
         session_opts,
         extension_opts,
         model_opts,
     } = args;
-    let tui = crate::session::tui::enabled(tui)?;
     #[cfg(feature = "acp-http")]
-    if daemon && !tui {
-        anyhow::bail!(
-            "--daemon needs the full terminal UI: add --tui, or set GOOSE_CLI_TUI=true, in an interactive terminal"
-        );
-    }
+    let tui = tui || daemon;
+    let tui = crate::session::tui::enabled(tui)?;
     #[cfg(feature = "telemetry")]
     if get_telemetry_choice().is_none() {
         configure_telemetry_consent_dialog()?;
@@ -2138,7 +2155,7 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
 
     #[cfg(feature = "acp-http")]
     if daemon {
-        return handle_daemon_session(identifier, resume).await;
+        return handle_daemon_session(identifier, resume, dir).await;
     }
 
     let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
@@ -3057,6 +3074,8 @@ pub async fn cli() -> anyhow::Result<()> {
             tui,
             #[cfg(feature = "acp-http")]
             daemon,
+            #[cfg(feature = "acp-http")]
+            dir,
             system,
             session_opts,
             extension_opts,
@@ -3071,6 +3090,8 @@ pub async fn cli() -> anyhow::Result<()> {
                 tui,
                 #[cfg(feature = "acp-http")]
                 daemon,
+                #[cfg(feature = "acp-http")]
+                dir,
                 system,
                 session_opts,
                 extension_opts,

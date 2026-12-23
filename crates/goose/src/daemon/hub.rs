@@ -43,6 +43,7 @@ use crate::session::Session;
 
 /// Buffers in use are kept beyond this number; idle ones are dropped, least recently used
 /// first, and their clients continue with a `Reset`.
+const MAX_STORED_SESSIONS: usize = 200;
 const MAX_BUFFERS: usize = 32;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Far more than can wait to be read; the ids of read ones are in the conversation.
@@ -146,6 +147,24 @@ impl DaemonHub {
             }
         }
         Ok(sessions)
+    }
+
+    /// The sessions saved on this machine, latest first.
+    pub async fn stored_sessions(&self) -> Result<Vec<SessionInfo>, DaemonError> {
+        let services = self.services().await?;
+        let sessions = services
+            .session_manager
+            .list_sessions_with_limit(MAX_STORED_SESSIONS)
+            .await?;
+        Ok(sessions
+            .into_iter()
+            .map(|session| SessionInfo {
+                active_run_id: services.runtime.runs.agent_run_id(&session.id),
+                id: session.id,
+                name: session.name,
+                working_dir: session.working_dir,
+            })
+            .collect())
     }
 
     pub async fn session(&self, session_id: &str) -> Result<SessionInfo, DaemonError> {
@@ -275,6 +294,11 @@ impl DaemonHub {
     async fn create(&self, request: CreateSession) -> Result<SessionInfo, DaemonError> {
         self.refuse_during_shutdown()?;
         let CreateSession { working_dir, name } = request;
+        // A client on another machine does not know the home directory of this one.
+        let working_dir = match (working_dir.strip_prefix("~"), dirs::home_dir()) {
+            (Ok(inside_home), Some(home)) => home.join(inside_home),
+            _ => working_dir,
+        };
         if !working_dir.is_absolute() || !working_dir.is_dir() {
             return Err(DaemonError::Invalid(format!(
                 "working_dir must be the absolute path of an existing directory: {}",
@@ -1322,6 +1346,21 @@ mod tests {
                 Err(DaemonError::Invalid(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn a_client_elsewhere_can_use_the_home_directory_and_find_saved_sessions() {
+        let fixture = Fixture::new().await;
+        let request = CreateSession {
+            working_dir: "~".into(),
+            name: Some("remote".to_string()),
+        };
+        let created = fixture.hub.create_session(request).await.unwrap();
+        assert_eq!(created.working_dir, dirs::home_dir().unwrap());
+
+        let stored = fixture.hub.stored_sessions().await.unwrap();
+        let found = stored.iter().find(|session| session.id == created.id);
+        assert_eq!(found.unwrap().name, "remote");
     }
 
     #[tokio::test]

@@ -218,7 +218,7 @@ pub fn get_input(
     }
 }
 
-fn handle_slash_command(input: &str) -> Option<InputResult> {
+pub fn handle_slash_command(input: &str) -> Option<InputResult> {
     let input = input.trim();
 
     // Command prefix constants

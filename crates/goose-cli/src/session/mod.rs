@@ -9,6 +9,7 @@ mod program_status;
 pub mod streaming_buffer;
 mod task_execution_display;
 mod thinking;
+pub(crate) mod tui;
 
 use crate::commands::session::handle_session_rename;
 use crate::session::program_status::{BlockedKind, ProgramStatus};
@@ -74,6 +75,8 @@ use tracing::warn;
 const SHELL_STATUS_FALLBACK_WIDTH: usize = 120;
 const SHELL_STATUS_MAX_LINES: usize = 3;
 const SHELL_STATUS_RESERVED_WIDTH: usize = 2;
+
+const INTERRUPT_PROMPT: &str = "Yes — what would you like me to do?";
 
 /// Upper bound on a *derived* extension name. Tools are exposed to the model as
 /// `{extension}__{tool}`, and several providers cap tool name length, so a name
@@ -600,13 +603,26 @@ impl CliSession {
 
     /// Start an interactive session, optionally with an initial message
     pub async fn interactive(&mut self, prompt: Option<String>) -> Result<()> {
+        self.run_with_lifecycle(prompt, false).await
+    }
+
+    /// Like [`CliSession::interactive`], rendered by the full terminal UI.
+    pub async fn interactive_tui(&mut self, prompt: Option<String>) -> Result<()> {
+        self.run_with_lifecycle(prompt, true).await
+    }
+
+    async fn run_with_lifecycle(&mut self, prompt: Option<String>, tui: bool) -> Result<()> {
         let banners = self.services.emit_session_start(&self.session_id).await?;
         if !banners.is_empty() {
             output::display_banner(&banners);
         }
         program_status::enable(self.output_format == "text");
 
-        let result = self.run_interactive(prompt).await;
+        let result = if tui {
+            self.run_tui(prompt).await
+        } else {
+            self.run_interactive(prompt).await
+        };
 
         self.services
             .emit_hook(goose::hooks::HookEvent::SessionEnd, &self.session_id)
@@ -660,18 +676,7 @@ impl CliSession {
 
             self.display_context_usage().await?;
 
-            let conversation_strings: Vec<String> = self
-                .messages
-                .user_visible_messages()
-                .iter()
-                .map(|msg| {
-                    let role = match msg.role {
-                        rmcp::model::Role::User => "User",
-                        rmcp::model::Role::Assistant => "Assistant",
-                    };
-                    format!("## {}: {}", role, msg.as_concat_text())
-                })
-                .collect();
+            let conversation_strings = self.conversation_strings();
 
             output::run_status_hook("waiting");
             program_status::report_idle();
@@ -684,6 +689,20 @@ impl CliSession {
         }
 
         Ok(())
+    }
+
+    fn conversation_strings(&self) -> Vec<String> {
+        self.messages
+            .user_visible_messages()
+            .iter()
+            .map(|msg| {
+                let role = match msg.role {
+                    rmcp::model::Role::User => "User",
+                    rmcp::model::Role::Assistant => "Assistant",
+                };
+                format!("## {}: {}", role, msg.as_concat_text())
+            })
+            .collect()
     }
 
     fn create_editor(
@@ -1262,7 +1281,7 @@ impl CliSession {
         Ok(new_session_id)
     }
 
-    async fn handle_load_skills(&mut self, names: &[String]) -> Result<()> {
+    fn push_load_skills_request(&mut self, names: &[String]) {
         // NOTE: We don't validate the skill names here because the load_skill tool will
         // handle that and provide feedback to the user if any skill names are invalid.
         let message = format!(
@@ -1274,6 +1293,10 @@ impl CliSession {
                 .join(", ")
         );
         self.push_message(Message::user().with_text(&message));
+    }
+
+    async fn handle_load_skills(&mut self, names: &[String]) -> Result<()> {
+        self.push_load_skills_request(names);
         output::show_thinking();
         let result = self
             .process_agent_response(true, CancellationToken::default())
@@ -1471,24 +1494,8 @@ impl CliSession {
                                 if cancelled_by_user {
                                     cancel_token_clone.cancel();
                                     drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
-                                    if !has_tool_response(&self.messages, &confirmation_request.id) {
-                                        let mut response_message = Message::user();
-                                        response_message.content.push(MessageContent::tool_response(
-                                            confirmation_request.id,
-                                            Err(ErrorData {
-                                                code: ErrorCode::INVALID_REQUEST,
-                                                message: std::borrow::Cow::from(
-                                                    "Tool call cancelled by user",
-                                                ),
-                                                data: None,
-                                            }),
-                                        ));
-                                        self.services
-                                            .session_manager
-                                            .add_message(&self.session_id, &response_message)
-                                            .await?;
-                                        self.messages.push(response_message);
-                                    }
+                                    drop(stream);
+                                    self.record_cancelled_tool_call(confirmation_request.id).await?;
                                     break;
                                 }
                             } else if let Some(request) = find_elicitation_request(&message) {
@@ -1722,7 +1729,40 @@ impl CliSession {
         Ok(())
     }
 
+    async fn record_cancelled_tool_call(&mut self, request_id: String) -> Result<()> {
+        if has_tool_response(&self.messages, &request_id) {
+            return Ok(());
+        }
+        let mut response_message = Message::user();
+        response_message.content.push(MessageContent::tool_response(
+            request_id,
+            Err(ErrorData {
+                code: ErrorCode::INVALID_REQUEST,
+                message: std::borrow::Cow::from("Tool call cancelled by user"),
+                data: None,
+            }),
+        ));
+        self.services
+            .session_manager
+            .add_message(&self.session_id, &response_message)
+            .await?;
+        self.messages.push(response_message);
+        Ok(())
+    }
+
     async fn handle_interrupted_messages(&mut self, interrupt: bool) -> Result<()> {
+        if self.repair_interrupted_messages(interrupt) {
+            output::render_message(
+                &Message::assistant().with_text(INTERRUPT_PROMPT),
+                self.debug,
+            );
+        }
+        Ok(())
+    }
+
+    /// Leaves the conversation in a state the next user message can follow.
+    /// Returns whether an [`INTERRUPT_PROMPT`] reply was appended.
+    fn repair_interrupted_messages(&mut self, interrupt: bool) -> bool {
         if interrupt {
             let mut cache = self.completion_cache.write().unwrap();
             cache.hint_status = HintStatus::Interrupted;
@@ -1745,8 +1785,6 @@ impl CliSession {
                     .collect()
             });
 
-        let interrupt_prompt = "Yes — what would you like me to do?";
-
         if !tool_requests.is_empty() {
             let mut response_message = Message::user();
 
@@ -1766,39 +1804,28 @@ impl CliSession {
                 ));
             }
             self.push_message(response_message);
-            self.push_message(Message::assistant().with_text(interrupt_prompt));
-            output::render_message(
-                &Message::assistant().with_text(interrupt_prompt),
-                self.debug,
-            );
-        } else {
-            while self.messages.last().is_some_and(Message::is_turn_context) {
+            self.push_message(Message::assistant().with_text(INTERRUPT_PROMPT));
+            return true;
+        }
+
+        while self.messages.last().is_some_and(Message::is_turn_context) {
+            self.messages.pop();
+        }
+        let Some(last_msg) = self.messages.last() else {
+            return false;
+        };
+        if last_msg.role != rmcp::model::Role::User {
+            return false;
+        }
+        match last_msg.content.first() {
+            Some(MessageContent::ToolResponse(_)) => {}
+            Some(_) => {
                 self.messages.pop();
             }
-            if let Some(last_msg) = self.messages.last() {
-                if last_msg.role == rmcp::model::Role::User {
-                    match last_msg.content.first() {
-                        Some(MessageContent::ToolResponse(_)) => {
-                            self.push_message(Message::assistant().with_text(interrupt_prompt));
-                            output::render_message(
-                                &Message::assistant().with_text(interrupt_prompt),
-                                self.debug,
-                            );
-                        }
-                        Some(_) => {
-                            self.messages.pop();
-                            let assistant_msg = Message::assistant().with_text(interrupt_prompt);
-                            self.push_message(assistant_msg.clone());
-                            output::render_message(&assistant_msg, self.debug);
-                        }
-                        None => {
-                            // Empty message content — nothing to do, just continue gracefully
-                        }
-                    }
-                }
-            }
+            None => return false,
         }
-        Ok(())
+        self.push_message(Message::assistant().with_text(INTERRUPT_PROMPT));
+        true
     }
 
     /// The session's single extension-loading gate: wait for the background
@@ -2007,10 +2034,21 @@ impl CliSession {
 
     /// Handle prompt command execution
     async fn handle_prompt_command(&mut self, opts: input::PromptCommandOptions) -> Result<()> {
+        if self.prepare_prompt_command(opts).await? {
+            output::show_thinking();
+            self.process_agent_response(true, CancellationToken::default())
+                .await?;
+            output::hide_thinking();
+        }
+        Ok(())
+    }
+
+    /// Returns whether the prompt's messages were added and await a response.
+    async fn prepare_prompt_command(&mut self, opts: input::PromptCommandOptions) -> Result<bool> {
         // name is required
         if opts.name.is_empty() {
             output::render_error("Prompt name argument is required");
-            return Ok(());
+            return Ok(false);
         }
 
         if opts.info {
@@ -2065,17 +2103,14 @@ impl CliSession {
                             }
                         }
 
-                        output::show_thinking();
-                        self.process_agent_response(true, CancellationToken::default())
-                            .await?;
-                        output::hide_thinking();
+                        return Ok(true);
                     }
                 }
                 Err(e) => output::render_error(&e.to_string()),
             }
         }
 
-        Ok(())
+        Ok(false)
     }
 
     fn push_message(&mut self, message: Message) {

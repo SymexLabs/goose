@@ -986,6 +986,14 @@ enum Command {
         )]
         history: bool,
 
+        /// Use the full terminal UI
+        #[arg(
+            long,
+            help = "Use the full terminal UI",
+            long_help = "Use the full terminal UI: a persistent input box, live tool status and inline approval dialogs. Set GOOSE_CLI_TUI=true to make it the default."
+        )]
+        tui: bool,
+
         /// Additional system prompt to customize agent behavior
         #[arg(
             long = "system",
@@ -1948,6 +1956,7 @@ struct InteractiveSessionArgs {
     fork: bool,
     edit: bool,
     history: bool,
+    tui: bool,
     system: Option<String>,
     session_opts: SessionOptions,
     extension_opts: ExtensionOptions,
@@ -1961,11 +1970,13 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         fork,
         edit,
         history,
+        tui,
         system,
         session_opts,
         extension_opts,
         model_opts,
     } = args;
+    let tui = crate::session::tui::enabled(tui)?;
     #[cfg(feature = "telemetry")]
     if get_telemetry_choice().is_none() {
         configure_telemetry_consent_dialog()?;
@@ -2047,18 +2058,21 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         max_turns: session_opts.max_turns,
         scheduled_job_id: None,
         interactive: true,
-        quiet: false,
+        quiet: tui,
         output_format: "text".to_string(),
         container: session_opts.container.map(Container::new),
         stats: false,
     })
     .await;
 
-    if (resume || fork) && history {
-        session.render_message_history();
-    }
-
-    let result = session.interactive(None).await;
+    let result = if tui {
+        session.interactive_tui(None).await
+    } else {
+        if (resume || fork) && history {
+            session.render_message_history();
+        }
+        session.interactive(None).await
+    };
     log_session_completion(&session, session_start, session_type, result.is_ok()).await;
     result
 }
@@ -2794,6 +2808,7 @@ async fn handle_default_session() -> Result<()> {
     let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
     let session_id = get_or_create_session_id(None, false, false, goose_mode).await?;
 
+    let tui = crate::session::tui::enabled(false)?;
     let mut session = match try_build_session(SessionBuilderConfig {
         session_id,
         resume: false,
@@ -2812,7 +2827,7 @@ async fn handle_default_session() -> Result<()> {
         max_turns: None,
         scheduled_job_id: None,
         interactive: true,
-        quiet: false,
+        quiet: tui,
         output_format: "text".to_string(),
         container: None,
         stats: false,
@@ -2827,7 +2842,11 @@ async fn handle_default_session() -> Result<()> {
         },
         Err(error) => return Err(error),
     };
-    session.interactive(None).await
+    if tui {
+        session.interactive_tui(None).await
+    } else {
+        session.interactive(None).await
+    }
 }
 
 pub async fn cli() -> anyhow::Result<()> {
@@ -2901,6 +2920,7 @@ pub async fn cli() -> anyhow::Result<()> {
             fork,
             edit,
             history,
+            tui,
             system,
             session_opts,
             extension_opts,
@@ -2912,6 +2932,7 @@ pub async fn cli() -> anyhow::Result<()> {
                 fork,
                 edit,
                 history,
+                tui,
                 system,
                 session_opts,
                 extension_opts,

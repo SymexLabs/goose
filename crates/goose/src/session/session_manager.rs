@@ -450,6 +450,10 @@ impl SessionManager {
         &self.storage
     }
 
+    pub(crate) fn agent_mail(&self) -> Arc<crate::agents::agent_mail::AgentMail> {
+        self.storage.agent_mail.clone()
+    }
+
     pub(crate) fn action_required(
         &self,
     ) -> Arc<crate::action_required_manager::ActionRequiredManager> {
@@ -843,6 +847,7 @@ pub struct SessionStorage {
     pool: tokio::sync::OnceCell<Pool<Sqlite>>,
     session_dir: PathBuf,
     action_required: Arc<crate::action_required_manager::ActionRequiredManager>,
+    agent_mail: Arc<crate::agents::agent_mail::AgentMail>,
 }
 
 pub(crate) fn role_to_string(role: &Role) -> &'static str {
@@ -1103,6 +1108,7 @@ impl SessionStorage {
             pool: tokio::sync::OnceCell::new(),
             session_dir,
             action_required: Arc::new(crate::action_required_manager::ActionRequiredManager::new()),
+            agent_mail: Arc::default(),
         }
     }
 

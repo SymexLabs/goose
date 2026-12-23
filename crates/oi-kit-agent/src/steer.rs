@@ -15,6 +15,8 @@ use crate::operation::{
     Operation, OperationResult,
 };
 
+use crate::subagent::is_subagent_update;
+
 pub type SteerQueue = Arc<Mutex<VecDeque<Message>>>;
 
 pub struct SteerOperation {
@@ -68,8 +70,10 @@ where
         emit: &Emitter,
     ) -> Result<OperationResult<E>> {
         let messages = messages_since_kickoff(conversation)?;
-        let between_turns =
-            ends_turn(messages) || last_effective_role(messages)? == EffectiveRole::Tool;
+        let ends_with_subagent_update = messages.last().is_some_and(is_subagent_update);
+        let between_turns = ends_turn(messages)
+            || ends_with_subagent_update
+            || last_effective_role(messages)? == EffectiveRole::Tool;
         if !between_turns {
             return not_applicable();
         }

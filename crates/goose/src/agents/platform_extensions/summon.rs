@@ -1,9 +1,10 @@
+use crate::agents::agent_mail::{agent_name, EVERYONE, MAIN_AGENT, MAX_MESSAGES_PER_RUN};
 use crate::agents::extension::PlatformExtensionContext;
 use crate::agents::platform_extensions::PlatformExtension;
-use crate::agents::state_machine::DELEGATED_META_KEY;
+use crate::agents::state_machine::{BACKGROUND_META_KEY, DELEGATED_META_KEY};
 use crate::agents::tool_execution::ToolCallContext;
 use crate::config::paths::Paths;
-use crate::config::{resolve_extensions_for_new_session, Config, GooseMode};
+use crate::config::{resolve_extensions_for_new_session, Config, ExtensionConfig, GooseMode};
 use crate::conversation::message::Message;
 use crate::recipe::build_recipe::build_recipe_from_template;
 use crate::recipe::local_recipes::load_local_recipe_file;
@@ -19,8 +20,9 @@ use oi_kit_agent::final_output::FinalOutputTool;
 use oi_kit_agent::mcp::client::Error;
 use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, InitializeResult, JsonObject, MetaObject,
-    ServerCapabilities, Tool,
+    ServerCapabilities, Tool, ToolAnnotations,
 };
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,10 @@ use tracing::warn;
 pub static EXTENSION_NAME: &str = "summon";
 
 const SUBAGENT_DESCRIPTION_BUDGET: usize = 160;
+const MAX_AGENT_NAME_LENGTH: usize = 32;
+const SEND_MESSAGE_TOOL_NAME: &str = "send_message";
+const READ_MESSAGES_TOOL_NAME: &str = "read_messages";
+const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn kind_plural(kind: SourceType) -> &'static str {
     match kind {
@@ -44,7 +50,9 @@ fn kind_plural(kind: SourceType) -> &'static str {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct DelegateParams {
+    pub name: Option<String>,
     pub instructions: Option<String>,
+    pub contract: Option<DelegateContract>,
     pub source: Option<String>,
     pub parameters: Option<HashMap<String, serde_json::Value>>,
     pub extensions: Option<Vec<String>>,
@@ -52,9 +60,97 @@ pub struct DelegateParams {
     pub model: Option<String>,
     pub temperature: Option<f32>,
     pub max_turns: Option<usize>,
-    pub context: Option<String>,
     pub working_dir: Option<String>,
     pub resume: Option<String>,
+    #[serde(default)]
+    pub is_background: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DelegateContract {
+    pub summary: String,
+    pub deliverables: Vec<String>,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub resources: Vec<String>,
+}
+
+impl DelegateContract {
+    fn to_markdown(&self) -> String {
+        let mut markdown = format!("# Contract\n\n{}", self.summary.trim());
+        for (title, items) in [
+            ("Deliverables", &self.deliverables),
+            ("Constraints", &self.constraints),
+            ("Resources", &self.resources),
+        ] {
+            if items.is_empty() {
+                continue;
+            }
+            markdown.push_str(&format!("\n\n## {title}\n"));
+            for item in items {
+                markdown.push_str(&format!("\n- {item}"));
+            }
+        }
+        markdown
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SendMessageParams {
+    to: String,
+    message: String,
+    #[serde(default)]
+    wait_for_reply: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadMessagesParams {
+    agent: Option<String>,
+}
+
+fn parse_params<T: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::Object(arguments.unwrap_or_default()))
+        .map_err(|e| format!("Invalid parameters: {e}"))
+}
+
+fn is_valid_agent_name(name: &str) -> bool {
+    (1..=MAX_AGENT_NAME_LENGTH).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// A subagent can message its team whatever extensions it was restricted to.
+fn enable_messaging(extensions: &mut Vec<ExtensionConfig>) {
+    let summon = extensions
+        .iter_mut()
+        .find(|extension| extension.key() == EXTENSION_NAME);
+    match summon {
+        Some(
+            ExtensionConfig::Platform {
+                available_tools, ..
+            }
+            | ExtensionConfig::Builtin {
+                available_tools, ..
+            },
+        ) => {
+            if !available_tools.is_empty()
+                && !available_tools
+                    .iter()
+                    .any(|tool| tool == SEND_MESSAGE_TOOL_NAME)
+            {
+                available_tools.push(SEND_MESSAGE_TOOL_NAME.to_string());
+            }
+        }
+        _ => extensions.push(ExtensionConfig::Platform {
+            name: EXTENSION_NAME.to_string(),
+            description: "Message the other agents".to_string(),
+            display_name: None,
+            bundled: None,
+            available_tools: vec![SEND_MESSAGE_TOOL_NAME.to_string()],
+        }),
+    }
 }
 
 const DEFAULT_RESUME_INSTRUCTIONS: &str = "Continue the task from where you left off.";
@@ -318,7 +414,12 @@ pub fn discover_filesystem_sources(working_dir: &Path) -> Vec<SourceEntry> {
     sources
 }
 
-fn delegated_result(text: String, subagent_id: &str) -> CallToolResult {
+fn delegated_result(
+    action: &str,
+    name: &str,
+    subagent_id: &str,
+    is_background: bool,
+) -> CallToolResult {
     let mut meta = MetaObject::new();
     meta.0.insert(
         "subagent_session_id".to_string(),
@@ -328,11 +429,19 @@ fn delegated_result(text: String, subagent_id: &str) -> CallToolResult {
         DELEGATED_META_KEY.to_string(),
         serde_json::Value::Bool(true),
     );
+    let mut text = format!("{action} agent {name} ({subagent_id})");
+    if is_background {
+        meta.0.insert(
+            BACKGROUND_META_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+        text.push_str(" in the background");
+    }
     CallToolResult::success(vec![ContentBlock::text(text)]).with_meta(Some(meta))
 }
 
-fn build_instructions_with_context(context: &str, instructions: &str) -> String {
-    let mut result = format!("# Reference Context\n\n{}", context);
+fn build_instructions_with_contract(contract: &DelegateContract, instructions: &str) -> String {
+    let mut result = contract.to_markdown();
     if !instructions.is_empty() {
         result.push_str(&format!("\n\n# Task Instructions\n\n{}", instructions));
     }
@@ -377,11 +486,11 @@ fn build_subagent_instructions(sources: &[SourceEntry]) -> String {
          context whether they want it invoked, and if so, call it.\n\
          • The user's request strongly matches a subagent's description — \
          call it.\n\n\
-         Calling a subagent normally means `delegate(source: \"<name>\", \
-         instructions: ...)`, which runs it as an isolated subagent and \
-         returns its result. Use `load(source: \"<name>\")` instead if you \
-         only want to read the subagent's instructions into your own \
-         context.",
+         Calling a subagent normally means `delegate(name: \"<short name>\", \
+         source: \"<name>\", instructions: ...)`, which runs it as an isolated \
+         subagent and returns its result. Use `load(source: \"<name>\")` \
+         instead if you only want to read the subagent's instructions into \
+         your own context.",
     ));
 
     out
@@ -480,6 +589,42 @@ impl SummonClient {
                     "type": "string",
                     "description": "Task instructions. Required for ad-hoc tasks. With `resume`, a message for the subagent, required when resuming a completed delegate."
                 },
+                "name": {
+                    "type": "string",
+                    "description": "Short name for the new agent, e.g. \"docs\": letters, digits, '-' and '_', at most 32. Required unless resuming. You and the other agents use it as the address for messages, so it must be unique among the agents still working. `main` and `all` are reserved."
+                },
+                "contract": {
+                    "type": "object",
+                    "description": "What the agent has to deliver and what it must respect. Required for ad-hoc tasks, optional with `source`. Give parallel agents that work together the same shared contract and put each one's individual task in `instructions`.",
+                    "properties": {
+                        "summary": {
+                            "type": "string",
+                            "description": "The overall goal and the background the agent needs, including who else works on it."
+                        },
+                        "deliverables": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "description": "The concrete results expected."
+                        },
+                        "constraints": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Rules to follow, such as which files each agent owns, agreed interfaces, or what not to change."
+                        },
+                        "resources": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Helpful files, URLs, commands, or findings, so the agent does not search for them again."
+                        }
+                    },
+                    "required": ["summary", "deliverables"]
+                },
+                "is_background": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "If true, you continue immediately while the agent works, and its messages and result reach you between your steps. Use it when you have other useful work or want to keep talking to the user. Leave it false when you need the result before you can do anything else."
+                },
                 "source": {
                     "type": "string",
                     "description": "Name of a recipe or agent to run."
@@ -511,17 +656,13 @@ impl SummonClient {
                     "minimum": 1,
                     "description": "Maximum turns for this delegate. Overrides recipe settings.max_turns and GOOSE_SUBAGENT_MAX_TURNS."
                 },
-                "context": {
-                    "type": "string",
-                    "description": "Reference context to inject into the delegate's system prompt. Use for background information, file contents, or constraints the delegate needs but that aren't part of the task instructions."
-                },
                 "working_dir": {
                     "type": "string",
                     "description": "Working directory for the delegate. Must be within the parent session's working directory. Defaults to the parent's working directory."
                 },
                 "resume": {
                     "type": "string",
-                    "description": "Subagent ID of an earlier delegate to continue. Only `instructions` can be combined with it."
+                    "description": "Subagent ID of an earlier delegate to continue. Only `instructions` and `is_background` can be combined with it; the agent keeps its name and contract."
                 }
             }
         });
@@ -530,19 +671,102 @@ impl SummonClient {
             "delegate",
             "Delegate a task to a subagent that runs independently with its own context.\n\n\
              Modes:\n\
-             1. Ad-hoc: Provide `instructions` for a custom task\n\
-             2. Source-based: Provide `source` name to run a subrecipe, recipe, or agent\n\
-             3. Combined: Pair a source with a task (e.g., source: \"deploy\", instructions: \"deploy to staging\")\n\
+             1. Ad-hoc: Provide `name`, `contract` and `instructions` for a custom task\n\
+             2. Source-based: Provide `name` and the `source` name of a subrecipe, recipe, or agent to run\n\
+             3. Combined: Pair a source with a task (e.g., name: \"staging\", source: \"deploy\", instructions: \"deploy to staging\")\n\
              4. Resume: Provide `resume` with the subagent ID of a failed or cancelled delegate to continue it instead of starting over. If the user says to continue after a stop, resume the ones from the latest stop unless they name others. A completed delegate can be resumed with `instructions` holding a follow-up; it keeps its earlier context.\n\n\
              Effective Delegation:\n\
-             - Delegates know only instructions + source content\n\
-             - Delegates cannot coordinate. Same-file work = conflicts.\n\
-             - You get a delegate's result back once it finishes.\n\n\
+             - Delegates know only contract + instructions + source content\n\
+             - Delegates can message you and each other by name with `send_message`, but they share the same files. Same-file work = conflicts.\n\
+             - You get a delegate's result back once it finishes. Do not wait for or poll a background delegate.\n\n\
              Research (read-only): delegates explore and report back.\n\
              Work (writes): partition files strictly - no two delegates touch the same file."
                 .to_string(),
             schema.as_object().unwrap().clone(),
         )
+    }
+
+    fn create_send_message_tool(&self, subagent_name: Option<&str>) -> Tool {
+        let mut properties = serde_json::json!({
+            "to": {
+                "type": "string",
+                "description": if subagent_name.is_some() {
+                    format!("Name of the agent to message, or `{MAIN_AGENT}` for the agent that delegated your task.")
+                } else {
+                    format!("Name of the agent to message, or `{EVERYONE}` for every agent still working.")
+                }
+            },
+            "message": {
+                "type": "string",
+                "description": "The message. The recipient sees only this text, not your conversation."
+            }
+        });
+        let description = match subagent_name {
+            Some(name) => {
+                properties["wait_for_reply"] = serde_json::json!({
+                    "type": "boolean",
+                    "default": false,
+                    "description": format!(
+                        "Wait up to {} seconds for messages and return all that arrived. Use it only when you cannot continue without an answer.",
+                        REPLY_TIMEOUT.as_secs()
+                    )
+                });
+                format!(
+                    "Send a message to one other agent. You are agent \"{name}\"; other agents reach you by that name.\n\n\
+                     Use it to agree on something that affects another agent's work, hand over a finding it needs, or ask a question you cannot answer yourself. Do not send progress reports: your final result reaches `{MAIN_AGENT}` by itself.\n\n\
+                     Messages from others appear in your conversation between your steps. You can send at most {MAX_MESSAGES_PER_RUN} messages."
+                )
+            }
+            None => format!(
+                "Send a message to an agent you delegated to while it is working, or to all of them with `{EVERYONE}`.\n\n\
+                 Use it to answer an agent's question, correct its course, or share something new. The agent reads it between its steps, and its replies reach you by themselves. To give a finished agent a follow-up task, use `delegate` with `resume`."
+            ),
+        };
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": properties,
+            "required": ["to", "message"]
+        });
+
+        Tool::new(
+            SEND_MESSAGE_TOOL_NAME,
+            description,
+            schema.as_object().unwrap().clone(),
+        )
+        .annotate(ToolAnnotations::from_raw(
+            Some("Send agent message".to_string()),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(false),
+        ))
+    }
+
+    fn create_read_messages_tool(&self) -> Tool {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "agent": {
+                    "type": "string",
+                    "description": "Only show messages from or to this agent. Messages to everyone are included."
+                }
+            }
+        });
+
+        Tool::new(
+            READ_MESSAGES_TOOL_NAME,
+            "Read the messages exchanged between you and the agents you delegated to, and among those agents.\n\n\
+             Messages between subagents are not shown to you automatically. Messages addressed to you are, so use this only when you need to know what the agents told each other."
+                .to_string(),
+            schema.as_object().unwrap().clone(),
+        )
+        .annotate(ToolAnnotations::from_raw(
+            Some("Read agent messages".to_string()),
+            Some(true),
+            Some(false),
+            Some(true),
+            Some(false),
+        ))
     }
 
     fn working_dir(&self, ctx: &ToolCallContext) -> PathBuf {
@@ -786,7 +1010,7 @@ impl SummonClient {
         }
 
         output.push_str("\nUse load(source: \"name\") to load into context.\n");
-        output.push_str("Use delegate(source: \"name\") to run as subagent.");
+        output.push_str("Use delegate(name: \"short name\", source: \"name\") to run as subagent.");
 
         Ok(vec![ContentBlock::text(output)])
     }
@@ -852,16 +1076,7 @@ impl SummonClient {
         working_dir: &Path,
         arguments: Option<JsonObject>,
     ) -> Result<CallToolResult, String> {
-        let params: DelegateParams = arguments
-            .map(|args| serde_json::from_value(serde_json::Value::Object(args)))
-            .transpose()
-            .map_err(|e| format!("Invalid parameters: {}", e))?
-            .unwrap_or_default();
-
-        match params.resume {
-            Some(_) => self.validate_resume_params(&params)?,
-            None => self.validate_delegate_params(&params)?,
-        }
+        let params: DelegateParams = parse_params(arguments)?;
 
         let mut session = self
             .context
@@ -876,17 +1091,107 @@ impl SummonClient {
         }
 
         if let Some(subagent_id) = &params.resume {
+            self.validate_resume_params(&params)?;
             return self
-                .resume_subagent(subagent_id, params.instructions, &session.id)
+                .resume_subagent(
+                    subagent_id,
+                    params.instructions,
+                    params.is_background,
+                    &session.id,
+                )
                 .await;
         }
         self.create_subagent(params, &session).await
+    }
+
+    async fn handle_send_message(
+        &self,
+        session_id: &str,
+        arguments: Option<JsonObject>,
+        cancellation_token: CancellationToken,
+    ) -> Result<CallToolResult, String> {
+        let params: SendMessageParams = parse_params(arguments)?;
+        if params.message.trim().is_empty() {
+            return Err("'message' must not be blank".to_string());
+        }
+        if params.wait_for_reply && !self.is_subagent(session_id).await? {
+            return Err(
+                "Only subagents can use 'wait_for_reply'. Replies reach you by themselves; send the message without it"
+                    .to_string(),
+            );
+        }
+
+        let mail = self.context.session_manager.agent_mail();
+        let recipients = mail.send(session_id, &params.to, &params.message)?;
+        let mut text = format!("Message sent to {}", recipients.join(", "));
+        if params.wait_for_reply {
+            let received = tokio::select! {
+                received = mail.next_inbox(session_id) => received,
+                _ = cancellation_token.cancelled() => Vec::new(),
+                _ = tokio::time::sleep(REPLY_TIMEOUT) => Vec::new(),
+            };
+            if received.is_empty() {
+                text.push_str(
+                    ". No reply came while waiting; a later one will appear between your steps",
+                );
+            }
+            for entry in received {
+                text.push_str(&format!(
+                    "\n\nMessage from agent \"{}\":\n\n{}",
+                    entry.from, entry.text
+                ));
+            }
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    async fn handle_read_messages(
+        &self,
+        session_id: &str,
+        arguments: Option<JsonObject>,
+    ) -> Result<CallToolResult, String> {
+        let params: ReadMessagesParams = parse_params(arguments)?;
+        if self.is_subagent(session_id).await? {
+            return Err(format!("Only {MAIN_AGENT} can read the agents' messages"));
+        }
+        let log = self
+            .context
+            .session_manager
+            .agent_mail()
+            .log(session_id, params.agent.as_deref());
+        let text = if log.is_empty() {
+            match params.agent {
+                Some(agent) => format!("There are no messages from or to {agent}"),
+                None => "There are no messages".to_string(),
+            }
+        } else {
+            log.iter()
+                .map(|entry| {
+                    format!(
+                        "#{} {} → {}: {}",
+                        entry.id, entry.from, entry.to, entry.text
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
+    async fn is_subagent(&self, session_id: &str) -> Result<bool, String> {
+        self.context
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map(|session| session.session_type == SessionType::SubAgent)
+            .map_err(|e| format!("Failed to get session: {e}"))
     }
 
     async fn resume_subagent(
         &self,
         subagent_id: &str,
         instructions: Option<String>,
+        is_background: bool,
         parent_id: &str,
     ) -> Result<CallToolResult, String> {
         let session_manager = &self.context.session_manager;
@@ -913,14 +1218,22 @@ impl SummonClient {
             ));
         }
         let instructions = instructions.unwrap_or_else(|| DEFAULT_RESUME_INSTRUCTIONS.to_string());
+        let mail = session_manager.agent_mail();
+        let name = agent_name(&subagent);
+        mail.join(parent_id, subagent_id, &name)?;
         session_manager
             .add_message(subagent_id, &Message::user().with_text(instructions))
             .await
-            .map_err(|e| format!("Failed to save the resume instructions: {e}"))?;
+            .map_err(|e| {
+                mail.finish(subagent_id);
+                format!("Failed to save the resume instructions: {e}")
+            })?;
 
         Ok(delegated_result(
-            format!("Resumed subagent {subagent_id}"),
+            "Resumed",
+            &name,
             subagent_id,
+            is_background,
         ))
     }
 
@@ -929,6 +1242,7 @@ impl SummonClient {
         params: DelegateParams,
         parent: &Session,
     ) -> Result<CallToolResult, String> {
+        let name = self.validate_delegate_params(&params)?.to_string();
         let mut recipe = self
             .build_delegate_recipe(&params, &parent.id, &parent.working_dir)
             .await?;
@@ -975,52 +1289,65 @@ impl SummonClient {
             .to_extension_data(&mut extension_data)
             .map_err(|e| format!("Failed to save delegate extensions: {e}"))?;
 
-        let child = self
-            .create_subagent_session(
-                &subagent_config.working_dir,
-                &parent.id,
-                "Delegated task".to_string(),
-            )
-            .await?;
         let task = recipe
             .prompt
             .clone()
             .unwrap_or_else(|| "Begin.".to_string());
-        self.context
-            .session_manager
-            .update(&child.id)
-            .recipe(Some(recipe))
-            .provider_name(&subagent_config.provider_name)
-            .model_config(subagent_config.model_config)
-            .extension_data(extension_data)
-            .apply()
-            .await
-            .map_err(|e| format!("Failed to save delegate configuration: {e}"))?;
-
-        self.context
-            .session_manager
-            .add_message(
-                &child.id,
-                &Message::user().with_text(format!("Subagent ID: {}\n\n{task}", child.id)),
-            )
-            .await
-            .map_err(|e| format!("Failed to save delegate task: {e}"))?;
+        let session_manager = &self.context.session_manager;
+        let mail = session_manager.agent_mail();
+        let child = self
+            .create_subagent_session(&subagent_config.working_dir, &parent.id, name.clone())
+            .await?;
+        let saved: Result<(), String> = async {
+            mail.join(&parent.id, &child.id, &name)?;
+            // Marked as provided by the user so that it is never replaced by a generated name.
+            session_manager
+                .update(&child.id)
+                .user_provided_name(name.as_str())
+                .recipe(Some(recipe))
+                .provider_name(&subagent_config.provider_name)
+                .model_config(subagent_config.model_config)
+                .extension_data(extension_data)
+                .apply()
+                .await
+                .map_err(|e| format!("Failed to save delegate configuration: {e}"))?;
+            session_manager
+                .add_message(
+                    &child.id,
+                    &Message::user().with_text(format!("Subagent ID: {}\n\n{task}", child.id)),
+                )
+                .await
+                .map_err(|e| format!("Failed to save delegate task: {e}"))?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = saved {
+            mail.finish(&child.id);
+            session_manager
+                .delete_session(&child.id)
+                .await
+                .map_err(|e| format!("{error}; failed to remove its session: {e}"))?;
+            return Err(error);
+        }
 
         Ok(delegated_result(
-            format!("Delegated to subagent {}", child.id),
+            "Delegated to",
+            &name,
             &child.id,
+            params.is_background,
         ))
     }
 
     fn validate_resume_params(&self, params: &DelegateParams) -> Result<(), String> {
         let conflicting: Vec<&str> = [
+            ("name", params.name.is_some()),
+            ("contract", params.contract.is_some()),
             ("source", params.source.is_some()),
             ("parameters", params.parameters.is_some()),
             ("extensions", params.extensions.is_some()),
             ("provider", params.provider.is_some()),
             ("model", params.model.is_some()),
             ("temperature", params.temperature.is_some()),
-            ("context", params.context.is_some()),
             ("working_dir", params.working_dir.is_some()),
             ("max_turns", params.max_turns.is_some()),
         ]
@@ -1029,7 +1356,7 @@ impl SummonClient {
         .collect();
         if !conflicting.is_empty() {
             return Err(format!(
-                "'resume' only accepts 'instructions'; remove {}",
+                "'resume' only accepts 'instructions' and 'is_background'; remove {}",
                 conflicting.join(", ")
             ));
         }
@@ -1037,9 +1364,37 @@ impl SummonClient {
         Ok(())
     }
 
-    fn validate_delegate_params(&self, params: &DelegateParams) -> Result<(), String> {
+    fn validate_delegate_params<'a>(&self, params: &'a DelegateParams) -> Result<&'a str, String> {
         if params.instructions.is_none() && params.source.is_none() {
             return Err("Must provide 'instructions' or 'source' (or both)".to_string());
+        }
+
+        let name = params
+            .name
+            .as_deref()
+            .ok_or("'name' is required: a short name other agents can use to message this one")?;
+        if !is_valid_agent_name(name) {
+            return Err(format!(
+                "'name' must be 1 to {MAX_AGENT_NAME_LENGTH} letters, digits, '-' or '_'"
+            ));
+        }
+
+        match &params.contract {
+            Some(contract) => {
+                if contract.summary.trim().is_empty() {
+                    return Err("'contract.summary' must not be blank".to_string());
+                }
+                if contract.deliverables.is_empty() {
+                    return Err("'contract.deliverables' must not be empty".to_string());
+                }
+            }
+            None if params.source.is_none() => {
+                return Err(
+                    "'contract' with 'summary' and 'deliverables' is required without 'source'"
+                        .to_string(),
+                );
+            }
+            None => {}
         }
 
         if params.parameters.is_some() && params.source.is_none() {
@@ -1052,7 +1407,7 @@ impl SummonClient {
             }
         }
 
-        Ok(())
+        Ok(name)
     }
 
     async fn build_delegate_recipe(
@@ -1068,9 +1423,9 @@ impl SummonClient {
             self.build_adhoc_recipe(params)?
         };
 
-        if let Some(ref context) = params.context {
+        if let Some(contract) = &params.contract {
             let existing = recipe.instructions.unwrap_or_default();
-            recipe.instructions = Some(build_instructions_with_context(context, &existing));
+            recipe.instructions = Some(build_instructions_with_contract(contract, &existing));
         }
 
         Ok(recipe)
@@ -1269,6 +1624,7 @@ impl SummonClient {
                 }
             }
         }
+        enable_messaging(&mut extensions);
 
         let (provider_name, model_config) =
             self.resolve_provider_config(params, recipe, session)?;
@@ -1414,21 +1770,26 @@ impl SummonClient {
 #[async_trait]
 impl PlatformExtension for SummonClient {
     async fn list_tools(&self, session_id: &str) -> Result<Vec<Tool>, Error> {
-        let is_subagent = self
+        let subagent = self
             .context
             .session_manager
             .get_session(session_id, false)
             .await
-            .map(|s| s.session_type == SessionType::SubAgent)
-            .unwrap_or(false);
+            .ok()
+            .filter(|session| session.session_type == SessionType::SubAgent);
 
-        let mut tools = vec![self.create_load_tool()];
-
-        if !is_subagent {
-            tools.push(self.create_delegate_tool());
-        }
-
-        Ok(tools)
+        Ok(match subagent {
+            Some(subagent) => vec![
+                self.create_load_tool(),
+                self.create_send_message_tool(Some(&agent_name(&subagent))),
+            ],
+            None => vec![
+                self.create_load_tool(),
+                self.create_delegate_tool(),
+                self.create_send_message_tool(None),
+                self.create_read_messages_tool(),
+            ],
+        })
     }
 
     async fn call_tool(
@@ -1436,35 +1797,26 @@ impl PlatformExtension for SummonClient {
         ctx: &ToolCallContext,
         name: &str,
         arguments: Option<JsonObject>,
-        _cancellation_token: CancellationToken,
+        cancellation_token: CancellationToken,
     ) -> Result<CallToolResult, Error> {
         let session_id = &ctx.session_id;
         let working_dir = self.working_dir(ctx);
-        match name {
-            "load" => match self.handle_load(session_id, &working_dir, arguments).await {
-                Ok(result) => Ok(result),
-                Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "Error: {}",
-                    error
-                ))])),
-            },
+        let result = match name {
+            "load" => self.handle_load(session_id, &working_dir, arguments).await,
             "delegate" => {
-                match self
-                    .handle_delegate(session_id, &working_dir, arguments)
+                self.handle_delegate(session_id, &working_dir, arguments)
                     .await
-                {
-                    Ok(result) => Ok(result),
-                    Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                        "Error: {}",
-                        error
-                    ))])),
-                }
             }
-            _ => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                "Error: Unknown tool: {}",
-                name
-            ))])),
-        }
+            SEND_MESSAGE_TOOL_NAME => {
+                self.handle_send_message(session_id, arguments, cancellation_token)
+                    .await
+            }
+            READ_MESSAGES_TOOL_NAME => self.handle_read_messages(session_id, arguments).await,
+            _ => Err(format!("Unknown tool: {name}")),
+        };
+        Ok(result.unwrap_or_else(|error| {
+            CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))])
+        }))
     }
 
     fn get_info(&self) -> Option<&InitializeResult> {
@@ -1550,9 +1902,17 @@ mod tests {
         )?.extensions;
         for (extensions, filter, expected) in [
             (None, None, vec!["summon"]),
-            (Some(vec![]), None, vec![]),
-            (declared.clone(), None, vec!["todo", "extensionmanager"]),
-            (declared, Some(vec!["todo".to_string()]), vec!["todo"]),
+            (Some(vec![]), None, vec!["summon"]),
+            (
+                declared.clone(),
+                None,
+                vec!["todo", "extensionmanager", "summon"],
+            ),
+            (
+                declared,
+                Some(vec!["todo".to_string()]),
+                vec!["todo", "summon"],
+            ),
         ] {
             let mut recipe = empty_recipe();
             recipe.extensions = extensions;
@@ -1603,7 +1963,9 @@ mod tests {
         let client =
             SummonClient::new(create_test_context_with_session_manager(manager.clone())).unwrap();
         let args = serde_json::json!({
+            "name": "reviewer",
             "instructions": "Review the change",
+            "contract": {"summary": "Ship the change", "deliverables": ["A review"]},
             "provider": "openai",
             "model": "test-model",
             "extensions": [],
@@ -1642,6 +2004,7 @@ mod tests {
         let reloaded = crate::session::SessionManager::new(temp_dir.path().to_path_buf());
         let child = reloaded.get_session(&child_id, true).await.unwrap();
         assert_eq!(child.session_type, SessionType::SubAgent);
+        assert_eq!(child.name, "reviewer");
         assert_eq!(child.parent_session_id.as_deref(), Some(parent.id.as_str()));
         assert_eq!(child.working_dir, child_dir.canonicalize().unwrap());
         assert_eq!(child.provider_name.as_deref(), Some("openai"));
@@ -1659,12 +2022,17 @@ mod tests {
             recipe.response.as_ref().unwrap().json_schema["required"],
             serde_json::json!(["summary"])
         );
-        assert!(
-            EnabledExtensionsState::from_extension_data(&child.extension_data)
-                .unwrap()
-                .extensions
-                .is_empty()
-        );
+        let extensions = EnabledExtensionsState::from_extension_data(&child.extension_data)
+            .unwrap()
+            .extensions;
+        assert_eq!(extensions.len(), 1);
+        for (tool, available) in [
+            (SEND_MESSAGE_TOOL_NAME, true),
+            ("load", false),
+            ("delegate", false),
+        ] {
+            assert_eq!(extensions[0].is_tool_available(tool), available, "{tool}");
+        }
         assert!(child.conversation.as_ref().unwrap().iter().any(|message| {
             message.content.iter().any(|content| {
                 matches!(content,
@@ -1874,6 +2242,7 @@ mod tests {
                 .await
                 .map_err(anyhow::Error::msg)?;
             assert_eq!(last_message(&manager, subagent_id).await?, expected);
+            manager.agent_mail().finish(subagent_id);
         }
         Ok(())
     }
@@ -1929,12 +2298,17 @@ mod tests {
             (
                 &parent.id,
                 serde_json::json!({"resume": subagent.id, "model": "other"}),
-                "'resume' only accepts 'instructions'; remove model",
+                "'resume' only accepts 'instructions' and 'is_background'; remove model",
             ),
             (
                 &parent.id,
                 serde_json::json!({"resume": subagent.id, "max_turns": 5}),
-                "'resume' only accepts 'instructions'; remove max_turns",
+                "'resume' only accepts 'instructions' and 'is_background'; remove max_turns",
+            ),
+            (
+                &parent.id,
+                serde_json::json!({"resume": subagent.id, "name": "other"}),
+                "'resume' only accepts 'instructions' and 'is_background'; remove name",
             ),
         ] {
             let error = resume(&client, session_id, args.clone()).await.unwrap_err();
@@ -1942,6 +2316,241 @@ mod tests {
         }
         let untouched = manager.get_session(&subagent.id, true).await?;
         assert!(untouched.conversation.as_ref().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn only_background_delegations_are_marked_as_such() -> Result<()> {
+        let _env = env_lock::lock_env([
+            ("GOOSE_SUBAGENT_PROVIDER", Some("openai")),
+            ("GOOSE_SUBAGENT_MODEL", Some("test-model")),
+        ]);
+        let temp_dir = TempDir::new()?;
+        let manager = Arc::new(crate::session::SessionManager::new(
+            temp_dir.path().to_path_buf(),
+        ));
+        let parent = create_session(&manager, &temp_dir, SessionType::User, None).await?;
+        let client = SummonClient::new(create_test_context_with_session_manager(manager.clone()))?;
+        let delegate = |is_background: bool| {
+            let args = serde_json::json!({
+                "name": "docs",
+                "instructions": "Write the docs",
+                "contract": {"summary": "Release", "deliverables": ["Docs"]},
+                "extensions": [],
+                "is_background": is_background
+            });
+            client.handle_delegate(&parent.id, temp_dir.path(), args.as_object().cloned())
+        };
+
+        let result = delegate(true).await.map_err(anyhow::Error::msg)?;
+        let meta = &result.meta.as_ref().unwrap().0;
+        assert_eq!(
+            meta.get(BACKGROUND_META_KEY),
+            Some(&serde_json::json!(true))
+        );
+        let first_id = meta["subagent_session_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            result.content[0].as_text().unwrap().text,
+            format!("Delegated to agent docs ({first_id}) in the background")
+        );
+
+        let error = delegate(false).await.unwrap_err();
+        assert!(error.contains("already working"), "{error}");
+
+        manager.agent_mail().finish(&first_id);
+        let result = delegate(false).await.map_err(anyhow::Error::msg)?;
+        let meta = &result.meta.as_ref().unwrap().0;
+        assert_eq!(meta.get(BACKGROUND_META_KEY), None);
+        assert_eq!(meta.get(DELEGATED_META_KEY), Some(&serde_json::json!(true)));
+        Ok(())
+    }
+
+    struct Team {
+        _temp_dir: TempDir,
+        manager: Arc<crate::session::SessionManager>,
+        client: SummonClient,
+        main_id: String,
+        docs_id: String,
+        tests_id: String,
+    }
+
+    impl Team {
+        async fn new() -> Result<Self> {
+            let temp_dir = TempDir::new()?;
+            let manager = Arc::new(crate::session::SessionManager::new(
+                temp_dir.path().to_path_buf(),
+            ));
+            let main_id = create_session(&manager, &temp_dir, SessionType::User, None)
+                .await?
+                .id;
+            let docs_id =
+                create_session(&manager, &temp_dir, SessionType::SubAgent, Some(&main_id))
+                    .await?
+                    .id;
+            let tests_id =
+                create_session(&manager, &temp_dir, SessionType::SubAgent, Some(&main_id))
+                    .await?
+                    .id;
+            let mail = manager.agent_mail();
+            for (id, name) in [(&docs_id, "docs"), (&tests_id, "tests")] {
+                mail.join(&main_id, id, name).map_err(anyhow::Error::msg)?;
+            }
+            let client =
+                SummonClient::new(create_test_context_with_session_manager(manager.clone()))?;
+            Ok(Self {
+                _temp_dir: temp_dir,
+                manager,
+                client,
+                main_id,
+                docs_id,
+                tests_id,
+            })
+        }
+
+        async fn call(
+            &self,
+            session_id: &str,
+            tool: &str,
+            args: serde_json::Value,
+            cancel: CancellationToken,
+        ) -> Result<String, String> {
+            let ctx = ToolCallContext::new(session_id.to_string(), None, None);
+            let result = self
+                .client
+                .call_tool(&ctx, tool, args.as_object().cloned(), cancel)
+                .await
+                .unwrap();
+            let text = result.content[0].as_text().unwrap().text.clone();
+            if result.is_error == Some(true) {
+                Err(text)
+            } else {
+                Ok(text)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_main_can_delegate_and_read_messages() -> Result<()> {
+        let team = Team::new().await?;
+        for (session_id, expected) in [
+            (
+                &team.main_id,
+                vec!["load", "delegate", "send_message", "read_messages"],
+            ),
+            (&team.docs_id, vec!["load", "send_message"]),
+        ] {
+            let tools = team.client.list_tools(session_id).await?;
+            let names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+            assert_eq!(names, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn messages_that_break_the_rules_are_refused() -> Result<()> {
+        let team = Team::new().await?;
+        for (session_id, tool, args, expected) in [
+            (
+                &team.docs_id,
+                "send_message",
+                serde_json::json!({"to": "all", "message": "hi"}),
+                "Only main can message everyone",
+            ),
+            (
+                &team.docs_id,
+                "send_message",
+                serde_json::json!({"to": "tests", "message": " "}),
+                "must not be blank",
+            ),
+            (
+                &team.main_id,
+                "send_message",
+                serde_json::json!({"to": "docs", "message": "hi", "wait_for_reply": true}),
+                "Replies reach you by themselves",
+            ),
+            (
+                &team.docs_id,
+                "read_messages",
+                serde_json::json!({}),
+                "Only main can read",
+            ),
+        ] {
+            let error = team
+                .call(session_id, tool, args.clone(), CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(error.contains(expected), "{args}: {error}");
+        }
+        assert!(team
+            .manager
+            .agent_mail()
+            .log(&team.main_id, None)
+            .is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_returns_the_peers_answer_and_main_can_read_the_exchange() -> Result<()> {
+        let team = Team::new().await?;
+        let mail = team.manager.agent_mail();
+
+        let (answer, replied) = tokio::join!(
+            team.call(
+                &team.docs_id,
+                "send_message",
+                serde_json::json!({"to": "tests", "message": "Which port?", "wait_for_reply": true}),
+                CancellationToken::new(),
+            ),
+            async {
+                while mail.log(&team.main_id, None).is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                team.call(
+                    &team.tests_id,
+                    "send_message",
+                    serde_json::json!({"to": "docs", "message": "8080"}),
+                    CancellationToken::new(),
+                )
+                .await
+            }
+        );
+
+        assert_eq!(replied.unwrap(), "Message sent to docs");
+        assert_eq!(
+            answer.unwrap(),
+            "Message sent to tests\n\nMessage from agent \"tests\":\n\n8080"
+        );
+        let log = team
+            .call(
+                &team.main_id,
+                "read_messages",
+                serde_json::json!({"agent": "docs"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(log, "#1 docs → tests: Which port?\n#2 tests → docs: 8080");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_the_wait_for_a_reply() -> Result<()> {
+        let team = Team::new().await?;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            team.call(
+                &team.docs_id,
+                "send_message",
+                serde_json::json!({"to": "tests", "message": "Hello?", "wait_for_reply": true}),
+                cancel,
+            ),
+        )
+        .await?
+        .unwrap();
+        assert!(result.contains("No reply came"), "{result}");
         Ok(())
     }
 
@@ -2427,15 +3036,11 @@ You review code."#;
     }
 
     #[tokio::test]
-    async fn test_context_injected_into_adhoc_recipe() {
+    async fn test_contract_injected_into_adhoc_recipe() {
         let temp_dir = TempDir::new().unwrap();
         let client = SummonClient::new(create_test_context()).unwrap();
 
-        let params = DelegateParams {
-            instructions: Some("do the task".to_string()),
-            context: Some("background info".to_string()),
-            ..Default::default()
-        };
+        let params = adhoc_params();
 
         let recipe = client
             .build_delegate_recipe(&params, "test", temp_dir.path())
@@ -2444,7 +3049,7 @@ You review code."#;
 
         assert_eq!(
             recipe.instructions.as_deref(),
-            Some("# Reference Context\n\nbackground info")
+            Some("# Contract\n\nShip it\n\n## Deliverables\n\n- A report\n\n## Constraints\n\n- Read only")
         );
         assert_eq!(recipe.prompt.as_deref(), Some("do the task"));
     }
@@ -2476,15 +3081,80 @@ You review code."#;
     }
 
     #[test]
-    fn test_build_instructions_with_context_wraps_existing_instructions() {
+    fn test_build_instructions_with_contract_wraps_existing_instructions() {
+        let contract = DelegateContract {
+            summary: "Ship it".to_string(),
+            deliverables: vec!["A report".to_string()],
+            constraints: Vec::new(),
+            resources: vec!["docs/plan.md".to_string()],
+        };
         assert_eq!(
-            build_instructions_with_context("background info", "Run deploy steps"),
-            "# Reference Context\n\nbackground info\n\n# Task Instructions\n\nRun deploy steps"
+            build_instructions_with_contract(&contract, "Run deploy steps"),
+            "# Contract\n\nShip it\n\n## Deliverables\n\n- A report\n\n## Resources\n\n- docs/plan.md\n\n# Task Instructions\n\nRun deploy steps"
         );
-        assert_eq!(
-            build_instructions_with_context("background info", ""),
-            "# Reference Context\n\nbackground info"
-        );
+    }
+
+    fn adhoc_params() -> DelegateParams {
+        DelegateParams {
+            name: Some("helper".to_string()),
+            instructions: Some("do the task".to_string()),
+            contract: Some(DelegateContract {
+                summary: "Ship it".to_string(),
+                deliverables: vec!["A report".to_string()],
+                constraints: vec!["Read only".to_string()],
+                resources: Vec::new(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn new_delegations_need_a_name_and_adhoc_ones_a_contract() {
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let named = |name: &str| DelegateParams {
+            name: Some(name.to_string()),
+            ..adhoc_params()
+        };
+        for (params, expected) in [
+            (
+                DelegateParams {
+                    name: None,
+                    ..adhoc_params()
+                },
+                "'name' is required",
+            ),
+            (named("two words"), "'name' must be"),
+            (named(&"a".repeat(33)), "'name' must be"),
+            (
+                DelegateParams {
+                    contract: None,
+                    ..adhoc_params()
+                },
+                "'contract' with",
+            ),
+            (
+                DelegateParams {
+                    contract: Some(DelegateContract {
+                        summary: "Ship it".to_string(),
+                        deliverables: Vec::new(),
+                        constraints: Vec::new(),
+                        resources: Vec::new(),
+                    }),
+                    ..adhoc_params()
+                },
+                "'contract.deliverables' must not be empty",
+            ),
+        ] {
+            let error = client.validate_delegate_params(&params).unwrap_err();
+            assert!(error.contains(expected), "{params:?}: {error}");
+        }
+
+        let from_source = DelegateParams {
+            source: Some("deploy".to_string()),
+            contract: None,
+            ..adhoc_params()
+        };
+        assert_eq!(client.validate_delegate_params(&from_source), Ok("helper"));
     }
 
     #[test]
@@ -2493,9 +3163,8 @@ You review code."#;
         let client = SummonClient::new(context).unwrap();
 
         let params = DelegateParams {
-            instructions: Some("do something".to_string()),
             max_turns: Some(0),
-            ..Default::default()
+            ..adhoc_params()
         };
         let result = client.validate_delegate_params(&params);
         assert_eq!(result, Err("'max_turns' must be at least 1".to_string()));
@@ -2507,9 +3176,8 @@ You review code."#;
         let client = SummonClient::new(context).unwrap();
 
         let params = DelegateParams {
-            instructions: Some("do something".to_string()),
             max_turns: Some(5),
-            ..Default::default()
+            ..adhoc_params()
         };
         assert!(client.validate_delegate_params(&params).is_ok());
     }

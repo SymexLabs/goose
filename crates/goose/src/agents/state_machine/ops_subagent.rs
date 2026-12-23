@@ -1,13 +1,11 @@
 use async_trait::async_trait;
 use futures::future;
-use futures::stream::{self, BoxStream, StreamExt};
+use futures::stream::{self, BoxStream};
 use oi_kit_agent::final_output::FinalOutputTool;
 use oi_kit_agent::subagent::{SubagentOutcome, SubagentRunner, SubagentUpdate};
-use rmcp::model::Role;
-use tokio_util::sync::CancellationToken;
 
 use crate::agents::state_machine::Emitter;
-use crate::agents::subagent_handler::ForegroundSubagentRunner;
+use crate::agents::subagent_handler::{AgentLabel, ForegroundSubagentRunner};
 use crate::conversation::message::{Message, MessageContent, SystemNotificationType};
 use crate::session::{Session, SessionType};
 use crate::utils::safe_truncate;
@@ -15,20 +13,21 @@ use crate::utils::safe_truncate;
 // Predates background subagents' removal and lives on in session histories, where older
 // histories still hold background delegations marked `false`.
 pub(crate) const DELEGATED_META_KEY: &str = "foreground_subagent";
+pub(crate) const BACKGROUND_META_KEY: &str = "background_subagent";
 const TASK_SNIPPET_CHARS: usize = 160;
 
 fn inline_notice(text: String) -> Message {
     Message::assistant().with_system_notification(SystemNotificationType::InlineMessage, text)
 }
 
-fn start_notice(subagent_id: &str, task: Option<&str>) -> String {
+fn start_notice(agent: &AgentLabel, task: Option<&str>) -> String {
     let snippet = task
         .map(|task| {
             let task = task.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!(" ({})", safe_truncate(&task, TASK_SNIPPET_CHARS))
+            format!(": {}", safe_truncate(&task, TASK_SNIPPET_CHARS))
         })
         .unwrap_or_default();
-    format!("Running subagent {subagent_id}{snippet}")
+    format!("{agent} started{snippet}")
 }
 
 fn is_resume(subagent: &Session) -> bool {
@@ -36,31 +35,24 @@ fn is_resume(subagent: &Session) -> bool {
         conversation
             .messages()
             .iter()
-            .filter(|message| {
-                message.role == Role::User
-                    && !message.is_tool_response()
-                    && message.is_user_visible()
-            })
+            .filter(|message| !message.is_tool_response() && message.is_user_visible())
             .count()
             > 1
     })
 }
 
 fn finished_notice(
-    subagent_id: &str,
+    agent: &AgentLabel,
     outcome: &SubagentOutcome,
     show_output: bool,
 ) -> Option<String> {
     let notice = match outcome {
         SubagentOutcome::Completed(output) if show_output => {
-            format!(
-                "Subagent {subagent_id} completed\n\n{}",
-                readable_output(output)
-            )
+            format!("{agent} completed\n\n{}", readable_output(output))
         }
-        SubagentOutcome::Completed(_) => format!("Subagent {subagent_id} completed"),
+        SubagentOutcome::Completed(_) => format!("{agent} completed"),
         SubagentOutcome::Failed(reason) => format!(
-            "Subagent {subagent_id} failed: {}",
+            "{agent} failed: {}",
             reason.lines().next().unwrap_or_default()
         ),
         SubagentOutcome::Cancelled => return None,
@@ -74,20 +66,27 @@ fn ended(outcome: SubagentOutcome) -> BoxStream<'static, SubagentUpdate> {
     ))))
 }
 
-fn delegated_subagent_ids(content: &[MessageContent]) -> impl Iterator<Item = &str> {
+/// The session id of each delegated subagent and whether it runs in the background.
+fn delegated_subagents(content: &[MessageContent]) -> impl Iterator<Item = (&str, bool)> {
     content.iter().filter_map(|content| {
         let MessageContent::ToolResponse(response) = content else {
             return None;
         };
         let result = response.tool_result.as_ref().ok()?;
         let meta = result.meta.as_ref()?;
-        if result.is_error == Some(true)
-            || meta.0.get(DELEGATED_META_KEY) != Some(&serde_json::Value::Bool(true))
-        {
+        let is_true = |key: &str| meta.0.get(key) == Some(&serde_json::Value::Bool(true));
+        if result.is_error == Some(true) || !is_true(DELEGATED_META_KEY) {
             return None;
         }
-        meta.0.get("subagent_session_id")?.as_str()
+        let subagent_id = meta.0.get("subagent_session_id")?.as_str()?;
+        Some((subagent_id, is_true(BACKGROUND_META_KEY)))
     })
+}
+
+fn is_background(message: &Message, subagent_session_id: &str) -> Option<bool> {
+    delegated_subagents(&message.content)
+        .find(|(id, _)| *id == subagent_session_id)
+        .map(|(_, background)| background)
 }
 
 fn readable_output(output: &str) -> String {
@@ -110,20 +109,28 @@ impl SubagentRunner<Session> for ForegroundSubagentRunner {
         if parent_session.session_type == SessionType::SubAgent {
             return Vec::new();
         }
-        delegated_subagent_ids(&message.content)
-            .map(str::to_owned)
+        delegated_subagents(&message.content)
+            .map(|(id, _)| id.to_owned())
             .collect()
+    }
+
+    fn runs_in_background(&self, message: &Message, subagent_session_id: &str) -> bool {
+        is_background(message, subagent_session_id) == Some(true)
     }
 
     async fn start(
         &self,
         parent_session: &Session,
         subagent_session_id: &str,
-        cancel: CancellationToken,
+        emit: &Emitter,
     ) -> BoxStream<'static, SubagentUpdate> {
+        let mail = self.session_manager().agent_mail();
         let subagent = match self.load(subagent_session_id).await {
             Ok(subagent) => subagent,
-            Err(error) => return ended(SubagentOutcome::Failed(error.to_string())),
+            Err(error) => {
+                mail.finish(subagent_session_id);
+                return ended(SubagentOutcome::Failed(error.to_string()));
+            }
         };
         if subagent.session_type != SessionType::SubAgent
             || subagent.parent_session_id.as_deref() != Some(parent_session.id.as_str())
@@ -132,24 +139,48 @@ impl SubagentRunner<Session> for ForegroundSubagentRunner {
                 "it does not belong to this session".to_string(),
             ));
         }
+        let background = parent_session
+            .conversation
+            .as_ref()
+            .and_then(|conversation| {
+                conversation
+                    .messages()
+                    .iter()
+                    .rev()
+                    .find_map(|message| is_background(message, subagent_session_id))
+            })
+            == Some(true);
+        let agent = AgentLabel {
+            id: subagent.id.clone(),
+            name: crate::agents::agent_mail::agent_name(&subagent),
+            background,
+        };
+        self.remember(agent.clone());
         if let Some(output) = subagent
             .conversation
             .as_ref()
             .and_then(FinalOutputTool::latest_turn_output)
         {
+            mail.finish(subagent_session_id);
             return ended(SubagentOutcome::Completed(output));
         }
+        // The delegation already added it unless goose was restarted since.
+        if mail.name(subagent_session_id).is_none() {
+            if let Err(reason) = mail.join(&parent_session.id, subagent_session_id, &agent.name) {
+                return ended(SubagentOutcome::Failed(reason));
+            }
+        }
         let notice = if is_resume(&subagent) {
-            format!("Resuming subagent {subagent_session_id}")
+            format!("{agent} resumed")
         } else {
             let task = subagent
                 .recipe
                 .as_ref()
                 .and_then(|recipe| recipe.prompt.as_deref());
-            start_notice(subagent_session_id, task)
+            start_notice(&agent, task)
         };
-        let notice = SubagentUpdate::ToParent(inline_notice(notice));
-        Box::pin(stream::once(future::ready(notice)).chain(self.spawn(subagent, cancel)))
+        emit.message(inline_notice(notice));
+        self.spawn(subagent, agent, emit)
     }
 
     fn on_subagent_finished(
@@ -159,9 +190,26 @@ impl SubagentRunner<Session> for ForegroundSubagentRunner {
         remaining: usize,
         emit: &Emitter,
     ) {
-        let show_output = remaining > 0 || emit.cancel_token().is_cancelled();
-        if let Some(notice) = finished_notice(subagent_session_id, outcome, show_output) {
+        self.session_manager()
+            .agent_mail()
+            .reported(subagent_session_id);
+        let (agent, background_remaining) = self.forget(subagent_session_id);
+        let agent = agent.unwrap_or_else(|| AgentLabel {
+            id: subagent_session_id.to_string(),
+            name: subagent_session_id.to_string(),
+            background: false,
+        });
+        // The parent only leaves a result unanswered while it waits for foreground agents.
+        let show_output = remaining > background_remaining || emit.cancel_token().is_cancelled();
+        if let Some(notice) = finished_notice(&agent, outcome, show_output) {
             emit.message(inline_notice(notice));
+        }
+    }
+
+    fn on_subagents_cancelled(&self, subagent_session_ids: &[String]) {
+        let mail = self.session_manager().agent_mail();
+        for subagent_session_id in subagent_session_ids {
+            mail.reported(subagent_session_id);
         }
     }
 }
@@ -171,11 +219,13 @@ mod tests {
     use std::sync::Arc;
 
     use anyhow::Result;
+    use futures::StreamExt;
     use oi_kit_agent::events::AgentEvent;
     use oi_kit_agent::subagent::SubagentOperation;
     use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, MetaObject};
     use tempfile::TempDir;
     use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::agents::state_machine::{
@@ -404,11 +454,9 @@ mod tests {
             };
             for content in message.content {
                 if let MessageContent::SystemNotification(notification) = content {
-                    assert_eq!(
-                        notification.notification_type,
-                        SystemNotificationType::InlineMessage
-                    );
-                    notices.push(notification.msg);
+                    if notification.notification_type == SystemNotificationType::InlineMessage {
+                        notices.push(notification.msg);
+                    }
                 }
             }
         }
@@ -430,12 +478,9 @@ mod tests {
         for (expected_id, expected_notice) in [
             (
                 &fixture.subagent_id,
-                format!("Subagent {} completed\n\ndone", fixture.subagent_id),
+                "Agent subagent completed\n\ndone".to_string(),
             ),
-            (
-                &second_subagent_id,
-                format!("Subagent {second_subagent_id} completed"),
-            ),
+            (&second_subagent_id, "Agent subagent completed".to_string()),
         ] {
             let (parent, result) =
                 run_step(&operation, &fixture.manager, &fixture.parent_id, &emit).await?;
@@ -480,8 +525,8 @@ mod tests {
         assert_eq!(
             notices(&mut rx),
             vec![
-                format!("Running subagent {}", fixture.subagent_id),
-                format!("Subagent {} failed: {reason}", fixture.subagent_id),
+                "Agent subagent started".to_string(),
+                format!("Agent subagent failed: {reason}"),
             ]
         );
         Ok(())
@@ -504,10 +549,7 @@ mod tests {
 
         assert_eq!(
             notices(&mut rx),
-            [format!(
-                "Subagent {} completed\n\ndone",
-                fixture.subagent_id
-            )]
+            [format!("Agent {} completed\n\ndone", fixture.subagent_id)]
         );
         Ok(())
     }
@@ -517,13 +559,14 @@ mod tests {
         let fixture = fixture().await?;
         let cancel = CancellationToken::new();
         cancel.cancel();
+        let (tx, _rx) = mpsc::unbounded_channel();
         let parent = fixture
             .manager
             .get_session(&fixture.parent_id, false)
             .await?;
         let updates: Vec<_> = fixture
             .runner()
-            .start(&parent, &fixture.subagent_id, cancel)
+            .start(&parent, &fixture.subagent_id, &Emitter::new(tx, cancel))
             .await
             .collect()
             .await;
@@ -549,20 +592,18 @@ mod tests {
             .manager
             .get_session(&fixture.parent_id, false)
             .await?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let updates: Vec<_> = fixture
             .runner()
-            .start(&parent, &fixture.subagent_id, CancellationToken::new())
+            .start(
+                &parent,
+                &fixture.subagent_id,
+                &Emitter::new(tx, CancellationToken::new()),
+            )
             .await
             .collect()
             .await;
-        let Some(SubagentUpdate::ToParent(notice)) = updates.first() else {
-            panic!("expected a start notice");
-        };
-        assert!(matches!(
-            notice.content.as_slice(),
-            [MessageContent::SystemNotification(notification)]
-                if notification.msg == format!("Resuming subagent {}", fixture.subagent_id)
-        ));
+        assert_eq!(notices(&mut rx), ["Agent subagent resumed"]);
         assert!(matches!(
             updates.last(),
             Some(SubagentUpdate::Finished(SubagentOutcome::Failed(reason)))
@@ -608,18 +649,63 @@ mod tests {
         assert!(hidden[1].starts_with("Subagent missing-subagent failed: "));
         assert!(notices(&mut rx)
             .iter()
-            .all(|notice| !notice.starts_with("Running subagent")));
+            .all(|notice| !notice.contains("started")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_agents_are_recognized_and_their_answered_results_stay_short() -> Result<()>
+    {
+        let fixture = fixture().await?;
+        let mut result = delegate_result(&fixture.subagent_id, true);
+        result
+            .meta
+            .as_mut()
+            .unwrap()
+            .0
+            .insert(BACKGROUND_META_KEY.to_string(), true.into());
+        let message = Message::user()
+            .with_tool_response("a", Ok(result))
+            .with_tool_response("b", Ok(delegate_result("foreground", true)));
+        let runner = fixture.runner();
+        assert!(runner.runs_in_background(&message, &fixture.subagent_id));
+        assert!(!runner.runs_in_background(&message, "foreground"));
+
+        for (id, background) in [("a", true), ("b", true), ("c", false)] {
+            runner.remember(AgentLabel {
+                id: id.to_string(),
+                name: id.to_string(),
+                background,
+            });
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let emit = Emitter::new(tx, CancellationToken::new());
+        let outcome = SubagentOutcome::Completed("done".to_string());
+        runner.on_subagent_finished("a", &outcome, 2, &emit);
+        runner.on_subagent_finished("c", &outcome, 1, &emit);
+        assert_eq!(
+            notices(&mut rx),
+            [
+                "Agent a (background) completed\n\ndone",
+                "Agent c completed"
+            ]
+        );
         Ok(())
     }
 
     #[test]
     fn start_notice_includes_a_single_line_task_snippet() {
+        let agent = AgentLabel {
+            id: "s1".to_string(),
+            name: "auth".to_string(),
+            background: true,
+        };
         assert_eq!(
             start_notice(
-                "s1",
+                &agent,
                 Some("Review the auth\nchanges in the login flow and report back")
             ),
-            "Running subagent s1 (Review the auth changes in the login flow and report back)"
+            "Agent auth (background) started: Review the auth changes in the login flow and report back"
         );
     }
 }

@@ -1,4 +1,5 @@
 mod active_run;
+pub(crate) mod agent_mail;
 pub mod context_report;
 pub mod execute_commands;
 pub mod extension;

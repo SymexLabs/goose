@@ -26,6 +26,7 @@ pub struct SessionRuntime {
     /// Per session, in attach order; the last one is who the session currently talks to.
     attachments: Mutex<HashMap<String, IndexMap<u64, Attachment>>>,
     steer_queues: Mutex<HashMap<String, SteerQueue>>,
+    steer_arrivals: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     lifetimes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(super) confirmations: ToolConfirmationCoordinator,
     pub runs: Arc<ActiveRunRegistry>,
@@ -38,6 +39,7 @@ impl SessionRuntime {
             resident: Mutex::new(lru::LruCache::unbounded()),
             attachments: Mutex::new(HashMap::new()),
             steer_queues: Mutex::new(HashMap::new()),
+            steer_arrivals: Mutex::new(HashMap::new()),
             lifetimes: Mutex::new(HashMap::new()),
             confirmations: ToolConfirmationCoordinator::new(),
             runs: Arc::new(ActiveRunRegistry::default()),
@@ -163,6 +165,17 @@ impl SessionRuntime {
 
     pub(super) async fn steer(&self, session_id: &str, message: Message) {
         self.steer_queue(session_id).lock().await.push_back(message);
+        self.steer_arrived(session_id).notify_one();
+    }
+
+    /// Notified after each message added to the session's steer queue.
+    pub(super) fn steer_arrived(&self, session_id: &str) -> Arc<tokio::sync::Notify> {
+        self.steer_arrivals
+            .lock()
+            .expect("session runtime poisoned")
+            .entry(session_id.to_string())
+            .or_default()
+            .clone()
     }
 
     pub(super) fn discard_pending_steers(&self, session_id: &str) {
@@ -204,6 +217,10 @@ impl SessionRuntime {
             .expect("session runtime poisoned")
             .remove(session_id);
         self.discard_pending_steers(session_id);
+        self.steer_arrivals
+            .lock()
+            .expect("session runtime poisoned")
+            .remove(session_id);
         self.confirmations.release(session_id);
         self.runs.cancel_agent_run(session_id);
     }

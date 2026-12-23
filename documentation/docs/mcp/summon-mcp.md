@@ -83,6 +83,7 @@ Use summon to delegate the release-notes recipe for this branch.
 
 ```
 ─── delegate | summon ───────────────────────────────────────
+name: release-notes
 source: release-notes
 
 The release-notes subagent reviewed the branch and drafted release notes:
@@ -102,8 +103,37 @@ Ask goose to use Summon in natural language, or call the tools directly:
 ```text
 load()
 load(source: "release-notes")
-delegate(source: "release-notes")
-delegate(instructions: "Review these docs and report stale links")
+delegate(name: "notes", source: "release-notes")
+delegate(
+  name: "links",
+  contract: {
+    summary: "Clean up the docs before the release",
+    deliverables: ["A list of stale links with the page each one is on"],
+    constraints: ["Do not edit any files"],
+    resources: ["documentation/docs"]
+  },
+  instructions: "Review these docs and report stale links",
+  is_background: true
+)
+send_message(to: "links", message: "Skip the blog posts")
+read_messages(agent: "links")
 ```
 
-Calling `load()` with no arguments lists available sources. `delegate` waits for the subagent to finish and returns its result.
+Calling `load()` with no arguments lists available sources.
+
+### Delegating Work
+
+Every new subagent gets a short `name` made of letters, digits, `-`, and `_`. A task without a `source` also needs a `contract`, which tells the subagent what to achieve (`summary`), what to hand back (`deliverables`), which rules to follow (`constraints`), and what helps with the work (`resources`). Subagents working on the same goal can share one contract, with their individual tasks in `instructions`.
+
+By default, `delegate` waits for the subagent to finish and returns its result. With `is_background: true`, goose continues working right away, and the subagent's messages and result arrive while it works.
+
+### Messages Between Agents
+
+| Tool | Available to | What it does |
+|------|--------------|--------------|
+| `send_message` | goose and subagents | Sends a message to one agent by name. Subagents reach goose as `main`. Only goose can message everyone, using `all`. |
+| `read_messages` | goose | Shows the messages the agents exchanged, optionally for a single agent. |
+
+Subagents can set `wait_for_reply: true` to wait up to two minutes for an answer. Messages between two subagents are shown to you but are not added to goose's conversation; goose reads them with `read_messages` when it needs them.
+
+Subagents can send messages even when you restrict their extensions, but they cannot delegate work themselves.

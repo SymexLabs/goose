@@ -1,5 +1,7 @@
+use super::agents::Agents;
 use super::composer::{Command, Composer, ComposerAction};
 use super::dialog::{Dialog, DialogOutcome};
+use super::queue::MessageQueue;
 use super::screen::Screen;
 use super::text::{accent, dim, plain, warning, Frame, Line};
 use super::transcript::{error_lines, notice_lines, user_lines, Transcript};
@@ -14,7 +16,8 @@ use crate::session::{
 use anyhow::Result;
 use crossterm::event::{Event, EventStream, KeyCode, KeyModifiers};
 use crossterm::style::Stylize;
-use futures::{StreamExt, TryStreamExt};
+use futures::future::{BoxFuture, OptionFuture};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use goose::agents::execute_commands::list_commands;
 use goose::agents::{
     context_management_unsupported_message, AgentEvent, SessionConfig, COMPACT_TRIGGERS,
@@ -24,7 +27,7 @@ use goose::config::GooseMode;
 use goose::conversation::message::Message;
 use goose::permission::Permission;
 use goose::slash_commands::recipe_slash_command;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -56,7 +59,7 @@ const CLI_COMMANDS: [(&str, &str); 13] = [
 ];
 
 const SHORTCUTS: [(&str, &str); 9] = [
-    ("Enter", "send, or queue while goose is working"),
+    ("Enter", "send; a working goose reads it at its next step"),
     ("Shift+Enter, Ctrl+J, \\Enter", "insert a newline"),
     ("Esc", "interrupt goose"),
     ("Shift+Tab", "cycle the approval mode"),
@@ -95,7 +98,8 @@ struct App {
     events: Option<EventStream>,
     composer: Composer,
     transcript: Transcript,
-    queue: VecDeque<String>,
+    agents: Agents,
+    queue: MessageQueue,
     status: Status,
     notice: Option<(&'static str, Instant)>,
     turn: Option<Turn>,
@@ -115,7 +119,8 @@ impl App {
             events: Some(EventStream::new()),
             composer,
             transcript: Transcript::new(),
-            queue: VecDeque::new(),
+            agents: Agents::default(),
+            queue: MessageQueue::default(),
             status,
             notice: None,
             turn: None,
@@ -216,20 +221,32 @@ impl App {
         }
     }
 
-    /// The user may be typing their next message when a tool needs approval, so
-    /// keys keep going to the composer until they pause. Otherwise an Enter meant
-    /// for the message would approve the tool call.
+    /// The user may be typing a message when a tool needs approval, so keys go to the
+    /// composer until the message is sent, and so does all text they start later. Otherwise
+    /// an Enter meant for the message would approve the tool call.
     async fn ask_permission(&mut self, dialog: &mut Dialog) -> Result<Option<usize>> {
+        let mut typing = true;
         loop {
             self.draw(Some(dialog))?;
             let event = tokio::select! {
                 event = self.next_event() => event?,
-                _ = tokio::time::sleep(TYPE_AHEAD_PAUSE) => return self.ask(dialog).await,
+                _ = tokio::time::sleep(TYPE_AHEAD_PAUSE), if typing && self.composer.text().is_empty() => {
+                    typing = false;
+                    continue;
+                }
             };
-            match self.handle_event(event) {
-                ComposerAction::Submit(input) => self.queue.push_back(input),
-                ComposerAction::Interrupt | ComposerAction::Exit => return Ok(None),
-                _ => {}
+            typing = typing || starts_message(&event);
+            match event {
+                Event::Key(key) if !typing => match dialog.handle_key(key) {
+                    DialogOutcome::Pending => {}
+                    DialogOutcome::Selected(index) => return Ok(Some(index)),
+                    DialogOutcome::Cancelled => return Ok(None),
+                },
+                event => match self.handle_event(event) {
+                    ComposerAction::Submit(input) => self.queue.push(input),
+                    ComposerAction::Interrupt | ComposerAction::Exit => return Ok(None),
+                    _ => {}
+                },
             }
         }
     }
@@ -243,15 +260,31 @@ impl App {
             lines: self.transcript.live(width, live_rows.max(3)),
             cursor: None,
         };
+        // A dialog needs the rows, and names the agent that asks.
+        if dialog.is_none() {
+            frame.lines.extend(self.agents.rows(width));
+        }
         if let Some(turn) = &self.turn {
             frame.lines.push(Line::default());
             frame.lines.push(spinner_line(turn).truncate(width));
         }
-        for queued in self.queue.iter().take(3) {
+        for queued in self.queue.texts().take(3) {
             let first = queued.lines().next().unwrap_or_default();
             frame
                 .lines
                 .push(Line::new(format!("  queued: {first}"), dim()).truncate(width));
+        }
+        if dialog.is_some() {
+            let draft = self.composer.text();
+            if let Some(first) = draft.lines().next() {
+                frame.lines.push(
+                    Line::new(
+                        format!("  typing: {first}  (Enter sends, Ctrl+C clears)"),
+                        dim(),
+                    )
+                    .truncate(width),
+                );
+            }
         }
         frame.lines.push(Line::default());
 
@@ -316,15 +349,29 @@ impl App {
     }
 
     fn restore_queue(&mut self) {
-        if self.queue.is_empty() {
+        let mut parts = self.queue.drain();
+        if parts.is_empty() {
             return;
         }
-        let mut parts: Vec<String> = self.queue.drain(..).collect();
         let draft = self.composer.text();
         if !draft.is_empty() {
             parts.push(draft);
         }
         self.composer.set_text(&parts.join("\n"));
+    }
+}
+
+/// Digits choose an option of the dialog.
+fn starts_message(event: &Event) -> bool {
+    match event {
+        Event::Paste(_) => true,
+        Event::Key(key) => {
+            matches!(key.code, KeyCode::Char(c) if !c.is_ascii_digit())
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        }
+        _ => false,
     }
 }
 
@@ -454,7 +501,9 @@ impl CliSession {
             app.push_message(message);
         }
         app.finish_transcript();
-        app.queue.extend(prompt);
+        if let Some(prompt) = prompt {
+            app.queue.push(prompt);
+        }
 
         let mut announce_idle = true;
         loop {
@@ -489,7 +538,7 @@ impl CliSession {
                 }
             };
             match app.handle_event(event) {
-                ComposerAction::Submit(input) => app.queue.push_back(input),
+                ComposerAction::Submit(input) => app.queue.push(input),
                 ComposerAction::Exit => return Ok(()),
                 ComposerAction::CycleMode => {
                     let mode = next_mode(app.status.mode);
@@ -836,6 +885,9 @@ impl CliSession {
             .try_flatten(),
         );
         let mut stop: Option<Stop> = None;
+        // Runs alongside the stream: it waits for a lock that the turn also takes, so
+        // awaiting it while the stream is not polled could deadlock.
+        let mut steering: Option<BoxFuture<'_, Result<()>>> = None;
         let mut has_prompted_elicitation = false;
         let mut prompted_credits_urls = HashSet::new();
         let mut tick = tokio::time::interval(TICK);
@@ -844,13 +896,26 @@ impl CliSession {
             if let Some(turn) = &mut app.turn {
                 turn.stopping = stop.is_some();
             }
+            if stop.is_none() && steering.is_none() {
+                steering = app
+                    .queue
+                    .next_steer()
+                    .map(|message| services.steer(&session_config.id, message).boxed());
+            }
             app.draw(None)?;
 
             let item = tokio::select! {
                 item = stream.next() => item,
+                Some(steered) = OptionFuture::from(steering.as_mut()) => {
+                    steering = None;
+                    if let Err(error) = steered {
+                        app.show_error(&error.to_string());
+                    }
+                    continue;
+                }
                 event = app.next_event() => {
                     match app.handle_event(event?) {
-                        ComposerAction::Submit(input) => app.queue.push_back(input),
+                        ComposerAction::Submit(input) => app.queue.push(input),
                         ComposerAction::Interrupt | ComposerAction::Exit => {
                             if stop.is_some() {
                                 break;
@@ -883,6 +948,9 @@ impl CliSession {
                     break;
                 }
                 Some(Ok(AgentEvent::Message(message))) => {
+                    if app.agents.track(&message) {
+                        continue;
+                    }
                     if let Some(request) = find_tool_confirmation(&message) {
                         if stop.is_some() {
                             continue;
@@ -892,12 +960,14 @@ impl CliSession {
                             Some(&request.tool_name),
                         );
                         output::emit_attention_bell();
-                        let mut dialog = Dialog::permission(&request);
+                        let mut dialog =
+                            Dialog::permission(&request, app.agents.asking(&request.id));
                         let permission = app
                             .ask_permission(&mut dialog)
                             .await?
                             .and_then(|index| dialog.permission_at(index))
                             .unwrap_or(Permission::Cancel);
+                        app.agents.answered(&request.id);
                         program_status::report(ProgramStatus::Working, None);
                         let cancelled = permission == Permission::Cancel;
                         if let Err(error) = services
@@ -914,6 +984,11 @@ impl CliSession {
                         if stop.is_some() {
                             continue;
                         }
+                        if let Some(agent) = app.agents.asking(&request.0) {
+                            let notice = format!("{agent} asks for your input");
+                            app.show_notice(&notice);
+                        }
+                        app.agents.answered(&request.0);
                         app.suspend()?;
                         let cancelled = prompt_elicitation(
                             &services,
@@ -938,6 +1013,9 @@ impl CliSession {
                             }
                         }
                     } else {
+                        if let Some(id) = message.id.as_deref().filter(|_| message.metadata.steer) {
+                            app.queue.delivered(id);
+                        }
                         log_tool_metrics(&message, &self.messages);
                         app.push_message(&message);
                         if output::get_credits_top_up_url(&message).is_some() {
@@ -953,6 +1031,8 @@ impl CliSession {
                     }
                 }
                 Some(Ok(AgentEvent::Usage(usage))) => {
+                    let lines = app.transcript.end_response(app.screen.width());
+                    app.screen.commit(lines);
                     if let Some(turn) = &mut app.turn {
                         turn.output_tokens += usage.usage.output_tokens.unwrap_or(0);
                     }
@@ -966,7 +1046,12 @@ impl CliSession {
                 }
             }
         }
+        // Only once neither can move a message anymore does the queue know what was read.
+        drop(steering);
         drop(stream);
+        services.discard_pending_steers(&self.session_id);
+        app.queue.end_turn();
+        app.agents.clear();
 
         app.finish_transcript();
         let elapsed = app.turn.take().map(|turn| turn.started.elapsed());

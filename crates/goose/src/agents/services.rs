@@ -7,6 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use oi_kit_agent::steer::SteerQueue;
+use oi_kit_agent::subagent::SubagentRuns;
 use tracing_futures::Instrument;
 
 use super::gen_ai_telemetry;
@@ -21,8 +22,8 @@ use crate::agents::provider_manager::{provider_name_for, ProviderManager};
 use crate::agents::session_runtime::{Attachment, SessionRuntime};
 use crate::agents::state_machine::{
     has_unapplied_tool_confirmation_response, pending_tool_confirmations,
-    persist_tool_confirmation_decision, run_goose, AutoEffortOperation, Emitter, GooseEffect,
-    Operation, StateMachine, DEFAULT_BLOCK_CAP,
+    persist_tool_confirmation_decision, run_goose, AutoEffortOperation, EffectHandler, Emitter,
+    GooseEffect, MachineEffect, Operation, StateMachine, SubagentOperation, DEFAULT_BLOCK_CAP,
 };
 use crate::agents::state_machine_builder::{build_state_machine, StateMachineConfig};
 use crate::agents::subagent_handler::ForegroundSubagentRunner;
@@ -750,6 +751,7 @@ impl StateMachineServices {
         self.session_manager
             .action_required()
             .forget_forwarded_from(session_id);
+        self.session_manager.agent_mail().forget_team(session_id);
         self.release_tool_session(session_id).await;
         self.providers.release(session_id);
     }
@@ -913,6 +915,7 @@ impl StateMachineServices {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn create_state_machine(
         self: &Arc<Self>,
         provider: Arc<dyn Provider>,
@@ -921,6 +924,7 @@ impl StateMachineServices {
         session_config: SessionConfig,
         cancel: CancellationToken,
         steer_queue: SteerQueue,
+        subagents: TurnSubagents,
     ) -> Result<StateMachine<'_, Session, GooseEffect>> {
         let tool_snapshot = self
             .runtime
@@ -934,6 +938,7 @@ impl StateMachineServices {
             session_config,
             cancel,
             steer_queue,
+            subagents,
             tool_snapshot,
         )
         .await
@@ -948,6 +953,7 @@ impl StateMachineServices {
         session_config: SessionConfig,
         cancel: CancellationToken,
         steer_queue: SteerQueue,
+        subagents: TurnSubagents,
         tool_snapshot: Arc<StdMutex<Option<Arc<ToolSnapshot>>>>,
     ) -> Result<StateMachine<'_, Session, GooseEffect>> {
         let settings = match &self.turn_settings {
@@ -980,7 +986,8 @@ impl StateMachineServices {
             tool_inspection_manager: &self.tool_inspection_manager,
             hook_manager: self.hook_manager.clone(),
             steer_queue,
-            subagent_runner: ForegroundSubagentRunner::new(Arc::clone(self)),
+            steer_arrived: self.runtime.steer_arrived(&session_config.id),
+            subagents,
             retry_timeout: settings.retry_timeout,
             on_failure_timeout: settings.on_failure_timeout,
             stop_hook_block_cap: settings.stop_hook_block_cap,
@@ -1222,6 +1229,7 @@ impl StateMachineServices {
         run_first: bool,
     ) -> BoxStream<'static, Result<AgentEvent>> {
         let session_id = session_config.id.clone();
+        let stream_session_id = session_id.clone();
         let services = Arc::clone(self);
         let turn_end = TurnEnd {
             services: Arc::clone(self),
@@ -1232,44 +1240,118 @@ impl StateMachineServices {
             let mut turn_end = turn_end;
             let turn_guard = turn_end.turn_guard.as_ref().expect("held until the turn ends");
             let mut run = run_first;
+            // Both outlive each machine, so background subagents keep running while the
+            // main agent waits for an approval.
+            let subagents = TurnSubagents::new(&services);
+            let (tx, mut emitted) = mpsc::unbounded_channel::<AgentEvent>();
+            let emit = Emitter::new(tx, cancel.clone());
+            let mut failure = None;
             loop {
                 if run {
-                    let mut stream = services
-                        .run_machine(session_config.clone(), cancel.clone())
-                        .await?;
+                    let stream = services
+                        .run_machine(
+                            session_config.clone(),
+                            cancel.clone(),
+                            subagents.clone(),
+                            &emit,
+                            &mut emitted,
+                        )
+                        .await;
+                    let mut stream = match stream {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    };
                     let mut has_confirmations = false;
                     while let Some(event) = stream.next().await {
-                        let event = event?;
+                        let event = match event {
+                            Ok(event) => event,
+                            Err(error) => {
+                                failure = Some(error);
+                                break;
+                            }
+                        };
                         for request_id in services.tool_confirmation_request_ids(&event) {
                             turn_guard.state().register_request(request_id);
                             has_confirmations = true;
                         }
                         yield event;
                     }
-                    if !has_confirmations {
+                    if failure.is_some() || !has_confirmations {
                         break;
                     }
                 }
-                if !turn_guard
-                    .state()
-                    .wait_for_all_confirmation_answers(&cancel)
-                    .await
-                {
+                let answered = {
+                    let state = turn_guard.state();
+                    let answers = state.wait_for_all_confirmation_answers(&cancel);
+                    tokio::pin!(answers);
+                    loop {
+                        tokio::select! {
+                            answered = &mut answers => break answered,
+                            Some(event) = emitted.recv() => yield event,
+                        }
+                    }
+                };
+                // A stopped turn still records the subagents it stops, or they would start
+                // again with the next prompt.
+                if !answered && subagents.runs.is_empty().await {
                     break;
                 }
                 run = true;
             }
+            if !subagents.runs.is_empty().await {
+                if let Err(error) = services
+                    .record_stopped_subagents(&session_id, subagents, &emit)
+                    .await
+                {
+                    warn!(%error, "Could not record the subagents stopped with the turn");
+                }
+                while let Ok(event) = emitted.try_recv() {
+                    yield event;
+                }
+            }
             turn_guard.state().clear_confirmations();
             turn_end.finish().await;
+            if let Some(error) = failure {
+                Err(error)?;
+            }
         };
-        crate::session_context::with_session_id_stream(Some(session_id), Box::pin(events))
+        crate::session_context::with_session_id_stream(Some(stream_session_id), Box::pin(events))
     }
 
-    async fn run_machine(
-        self: &Arc<Self>,
+    /// A turn can end on an error while background subagents run. Without a record they would
+    /// start again with the next prompt.
+    async fn record_stopped_subagents(
+        &self,
+        session_id: &str,
+        subagents: TurnSubagents,
+        emit: &Emitter,
+    ) -> Result<()> {
+        let session = self.session_manager.get_session(session_id, true).await?;
+        let conversation = session.conversation.clone().unwrap_or_default();
+        let operation =
+            SubagentOperation::new(Arc::new(subagents.runner)).with_runs(subagents.runs);
+        let mut effects: Vec<GooseEffect> = operation
+            .finalize_cancellation(&session, &conversation, emit)
+            .await;
+        for effect in &mut effects {
+            effect.ensure_message_ids();
+        }
+        self.session_manager
+            .apply_effects(&session, &mut effects, emit)
+            .await
+    }
+
+    async fn run_machine<'a>(
+        self: &'a Arc<Self>,
         session_config: SessionConfig,
         cancel: CancellationToken,
-    ) -> Result<BoxStream<'_, Result<AgentEvent>>> {
+        subagents: TurnSubagents,
+        emit: &'a Emitter,
+        emitted: &'a mut mpsc::UnboundedReceiver<AgentEvent>,
+    ) -> Result<BoxStream<'a, Result<AgentEvent>>> {
         let session_manager = self.session_manager.clone();
         let session_id = session_config.id.clone();
         let provider = self.provider(&session_id).await?;
@@ -1312,6 +1394,7 @@ impl StateMachineServices {
                 session_config,
                 cancel.clone(),
                 steer_queue,
+                subagents,
             )
             .await?;
         let hook_manager = self.hook_manager.clone();
@@ -1324,8 +1407,6 @@ impl StateMachineServices {
 
         Ok(Box::pin(
             async_stream::try_stream! {
-                let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
-                let emit = Emitter::new(tx, cancel.clone());
                 let result = {
                     let run = crate::session_context::with_session_id(
                         Some(session_id.clone()),
@@ -1335,22 +1416,21 @@ impl StateMachineServices {
                             &hook_manager,
                             &tool_snapshot,
                             &session_id,
-                            &emit,
+                            emit,
                         ),
                     );
                     tokio::pin!(run);
                     loop {
                         tokio::select! {
                             biased;
-                            Some(event) = rx.recv() => yield event,
+                            Some(event) = emitted.recv() => yield event,
                             result = &mut run => break result,
                         }
                     }
                 };
                 result?;
-                // Without this the drain below never ends: `run` only borrows the emitter.
-                drop(emit);
-                while let Some(event) = rx.recv().await {
+                // Subagents that keep running hold the channel open, so it never closes here.
+                while let Ok(event) = emitted.try_recv() {
                     yield event;
                 }
             }
@@ -1555,6 +1635,22 @@ impl StateMachineServices {
 
 /// Ends a turn however its stream stops (finished, failed, cancelled or dropped): frees
 /// the session and trims what went over the limit while every session was busy.
+/// The subagents of one turn, shared by every machine built for it.
+#[derive(Clone)]
+pub(crate) struct TurnSubagents {
+    pub(crate) runner: ForegroundSubagentRunner,
+    pub(crate) runs: SubagentRuns,
+}
+
+impl TurnSubagents {
+    pub(crate) fn new(services: &Arc<StateMachineServices>) -> Self {
+        Self {
+            runner: ForegroundSubagentRunner::new(Arc::clone(services)),
+            runs: SubagentRuns::default(),
+        }
+    }
+}
+
 struct TurnEnd {
     services: Arc<StateMachineServices>,
     turn_guard: Option<ActiveTurnGuard>,

@@ -888,7 +888,7 @@ async fn a_subagent_runs_the_parents_hooks_and_is_released_when_it_finishes() ->
 
     api.on("hand this off").call(
         "delegate",
-        json!({ "instructions": "print the subagent marker", "max_turns": 3 }),
+        json!({ "name": "helper", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "print the subagent marker", "max_turns": 3 }),
     );
     api.on("print the subagent marker")
         .call("shell", json!({ "command": "echo marker-from-subagent" }));
@@ -992,7 +992,7 @@ async fn a_subagent_fires_the_prompt_hooks_for_its_task_and_each_resume() -> Res
 
     api.on("hand this off").call(
         "delegate",
-        json!({ "instructions": "name the planets", "max_turns": 3 }),
+        json!({ "name": "helper", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "name the planets", "max_turns": 3 }),
     );
     api.on("name the planets").call(
         oi_kit_agent::final_output::FINAL_OUTPUT_TOOL_NAME,
@@ -1052,7 +1052,7 @@ async fn a_subagent_asks_the_parents_client_for_approval_in_the_parents_mode() -
 
     api.on("hand this off").call(
         "delegate",
-        json!({ "instructions": "print the subagent marker", "max_turns": 3 }),
+        json!({ "name": "helper", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "print the subagent marker", "max_turns": 3 }),
     );
     api.on("print the subagent marker")
         .call("shell", json!({ "command": "echo marker-from-subagent" }));
@@ -1140,7 +1140,7 @@ async fn a_subagents_elicitation_is_answered_by_the_parents_client() -> Result<(
 
     api.on("hand this off").call(
         "delegate",
-        json!({ "instructions": "find out who is asking", "max_turns": 3 }),
+        json!({ "name": "helper", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "find out who is asking", "max_turns": 3 }),
     );
     api.on("find out who is asking")
         .call("asks_a_name__elicit", json!({ "echo_meta": true }));
@@ -1210,12 +1210,12 @@ async fn concurrent_subagents_get_their_own_answers_for_the_same_tool_call_id() 
         (
             "call_first",
             "delegate",
-            json!({ "instructions": "the approved task", "max_turns": 3 }),
+            json!({ "name": "first", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "the approved task", "max_turns": 3 }),
         ),
         (
             "call_second",
             "delegate",
-            json!({ "instructions": "the denied task", "max_turns": 3 }),
+            json!({ "name": "second", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "the denied task", "max_turns": 3 }),
         ),
     ]);
     api.on("the approved task").calls([(
@@ -1373,7 +1373,7 @@ async fn cancelling_the_parent_ends_a_waiting_subagent() -> Result<()> {
     enable_summon(&services, &session_id).await?;
     api.on("hand this off").call(
         "delegate",
-        json!({ "instructions": "wait for approval", "max_turns": 3 }),
+        json!({ "name": "helper", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "wait for approval", "max_turns": 3 }),
     );
     api.on("wait for approval")
         .call("shell", json!({ "command": "echo never" }));
@@ -1549,7 +1549,7 @@ async fn a_subagent_that_ran_out_of_turns_finishes_after_resume() -> Result<()> 
     enable_summon(&services, &session_id).await?;
     api.on("hand this off").call(
         "delegate",
-        json!({ "instructions": "count the files", "max_turns": 1 }),
+        json!({ "name": "helper", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "count the files", "max_turns": 1 }),
     );
     api.on("count the files")
         .call("shell", json!({ "command": "echo partial-progress" }));
@@ -1586,7 +1586,7 @@ async fn a_stopped_subagent_is_released_before_a_slow_session_end_hook_and_resum
     enable_summon(&services, &session_id).await?;
     api.on("hand this off").call(
         "delegate",
-        json!({ "instructions": "wait for approval", "max_turns": 3 }),
+        json!({ "name": "helper", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "wait for approval", "max_turns": 3 }),
     );
     api.on("wait for approval")
         .call("shell", json!({ "command": "echo never" }));

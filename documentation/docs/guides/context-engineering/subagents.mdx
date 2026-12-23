@@ -42,6 +42,24 @@ You can run multiple subagents sequentially or in parallel.
 | **Sequential** (Default) | Tasks execute one after another | "first...then", "after" | `"First analyze the code, then generate documentation"` |
 | **Parallel** | Tasks execute simultaneously | "parallel", "simultaneously", "at the same time", "concurrently" | `"Create three HTML templates in parallel"` |
 
+### Background Subagents
+
+Normally, goose waits for its subagents before it continues. When goose has other work to do, or you want to keep talking to it, ask it to run a subagent in the background:
+
+```
+"Update the changelog in the background while we fix the failing test"
+```
+
+goose continues right away and receives the subagent's messages and result while it works.
+
+### Working Together
+
+goose gives each subagent a name and, for tasks that are not based on a recipe or agent, a contract with a summary, deliverables, constraints, and helpful resources. Subagents can use these names to message each other or goose, for example to agree on an interface. Only goose can message all subagents at once.
+
+You see the messages subagents send. Messages between two subagents are not added to goose's conversation, but goose can read them when needed.
+
+Subagents share the same files, so ask goose to give each one its own files to change.
+
 ## Monitoring Subagent Activity
 
 When goose delegates work to a subagent, you can see the subagent's tool calls in real-time. This transparency helps you understand what the subagent is doing and verify it's on the right track.
@@ -309,7 +327,7 @@ Subagent turn limits use the first configured value below:
 Control which tools and capabilities subagents can access. By default, subagents inherit all extensions from your main session, but you can restrict access for security, focus or performance.
 
 :::note Summon Extension
-The `delegate` and `load` tools are provided by the `summon` platform extension, which is enabled by default. If you are using a [recipe](/docs/guides/recipes/) with an explicit `extensions` block, you must include `summon` in that list or the `delegate` tool will not be available:
+The `delegate`, `load`, `send_message`, and `read_messages` tools are provided by the `summon` platform extension, which is enabled by default. If you are using a [recipe](/docs/guides/recipes/) with an explicit `extensions` block, you must include `summon` in that list or the `delegate` tool will not be available:
 
 ```yaml
 extensions:
@@ -354,12 +372,14 @@ Subagents have access to these safe operations:
 - **Extension discovery**: Search for available extensions to understand what tools are available
 - **Resource access**: Read and list resources from enabled extensions for context
 - **Extension tools**: Use tools from extensions specified in recipes or inherited from the parent session
+- **Messages**: Send messages to goose and to other subagents by name, even when their extensions are restricted
 
 ### Restricted Operations
 
 The following operations are blocked to ensure subagents remain focused on their assigned tasks without affecting the broader system state:
 
 - **Subagent spawning**: Cannot create additional subagents to prevent infinite recursion
+- **Broadcasts**: Cannot message all agents at once
 - **Extension management**: Cannot enable, disable, or modify extensions to avoid conflicts with the main session
 - **Schedule management**: Cannot create, modify, or delete scheduled tasks to prevent interference with parent workflows
 

@@ -207,8 +207,10 @@ settings:
         .build()
         .expect("valid recipe");
     pipeline.set_recipe(recipe).await?;
-    api.on("Delegate the bounded child")
-        .call("delegate", json!({ "source": "bounded" }));
+    api.on("Delegate the bounded child").call(
+        "delegate",
+        json!({ "name": "bounded", "source": "bounded" }),
+    );
     api.on("Keep taking actions")
         .unadvertised_call("keep_working", json!({}));
     let failure = format!("failed: {MAX_TURNS_MESSAGE}");
@@ -272,7 +274,7 @@ async fn final_output_beside_delegate_is_not_shown_before_the_subagent_runs() ->
         (
             "call_delegate",
             "delegate",
-            json!({ "instructions": "Find the answer", "max_turns": 1 }),
+            json!({ "name": "helper", "contract": { "summary": "Test task", "deliverables": ["Its outcome"] }, "instructions": "Find the answer", "max_turns": 1 }),
         ),
         (
             "call_early_output",

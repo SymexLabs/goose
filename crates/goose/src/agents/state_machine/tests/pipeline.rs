@@ -226,6 +226,7 @@ impl TestPipeline {
                 },
                 cancel,
                 services.runtime.steer_queue(&self.session_id),
+                crate::agents::services::TurnSubagents::new(services),
             )
             .await
             .expect("state machine should build")

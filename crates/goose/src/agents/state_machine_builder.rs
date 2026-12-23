@@ -16,18 +16,18 @@ use oi_kit_providers::model::ModelConfig;
 use oi_kit_providers::typesafe::{TypeSafeProvider, TYPESAFE_DEFAULT_HOST};
 use tokio_util::sync::CancellationToken;
 
+use crate::agents::services::TurnSubagents;
 use crate::agents::state_machine::{
-    recipe_unsupported_message, CompactionMode, CompactionOperation, ContextRelevanceOperation,
-    DoctorOperation, ExpiredToolsOperation, FinalOutputOperation, GooseEffect, GooseExtensions,
-    GooseFinalOutputSchemaSource, GooseInferenceProvider, GooseInferenceRequestPreparer,
-    GooseSkillSource, GooseToolApproval, InferenceRunner, McpPromptOperation, Operation,
-    PlatformExtensionOperation, ProjectOperation, RecipeOperation, RetryOperation, SkillOperation,
-    SlashCommandOperation, StateMachine, StatusOperation, Step, StopHookOperation,
-    SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation, ToolApprovalOperation,
-    ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation, UnavailableDecisions,
-    UnhandledToolCallsOperation, NO_SKILLS_HELP,
+    recipe_unsupported_message, AgentMailOperation, CompactionMode, CompactionOperation,
+    ContextRelevanceOperation, DoctorOperation, ExpiredToolsOperation, FinalOutputOperation,
+    GooseEffect, GooseExtensions, GooseFinalOutputSchemaSource, GooseInferenceProvider,
+    GooseInferenceRequestPreparer, GooseSkillSource, GooseToolApproval, InferenceRunner,
+    McpPromptOperation, Operation, PlatformExtensionOperation, ProjectOperation, RecipeOperation,
+    RetryOperation, SkillOperation, SlashCommandOperation, StateMachine, StatusOperation, Step,
+    StopHookOperation, SubagentOperation, SubdirectoryHintOperation, ThinkingRecoveryOperation,
+    ToolApprovalOperation, ToolDeferral, ToolDeferralOperation, ToolPairCompactionOperation,
+    UnavailableDecisions, UnhandledToolCallsOperation, NO_SKILLS_HELP,
 };
-use crate::agents::subagent_handler::ForegroundSubagentRunner;
 use crate::agents::tool_execution::DECLINED_RESPONSE;
 use crate::agents::tool_snapshot::ToolSnapshot;
 use crate::agents::StateMachineServices;
@@ -54,7 +54,8 @@ pub(crate) struct StateMachineConfig<'a> {
     pub(crate) tool_inspection_manager: &'a ToolInspectionManager,
     pub(crate) hook_manager: HookManager,
     pub(crate) steer_queue: SteerQueue,
-    pub(crate) subagent_runner: ForegroundSubagentRunner,
+    pub(crate) subagents: TurnSubagents,
+    pub(crate) steer_arrived: Arc<tokio::sync::Notify>,
     pub(crate) retry_timeout: Duration,
     pub(crate) on_failure_timeout: Duration,
     pub(crate) stop_hook_block_cap: u32,
@@ -120,7 +121,8 @@ pub(crate) fn build_state_machine(
         tool_inspection_manager,
         hook_manager,
         steer_queue,
-        subagent_runner,
+        steer_arrived,
+        subagents,
         retry_timeout,
         on_failure_timeout,
         stop_hook_block_cap,
@@ -208,12 +210,16 @@ pub(crate) fn build_state_machine(
         )),
         Arc::new(UnhandledToolCallsOperation::new()),
         Arc::new(
-            SubagentOperation::new(Arc::new(subagent_runner)).with_max_concurrency(
-                Config::global()
-                    .get_param::<NonZeroUsize>("GOOSE_MAX_CONCURRENT_SUBAGENTS")
-                    .unwrap_or(NonZeroUsize::new(5).unwrap()),
-            ),
+            SubagentOperation::new(Arc::new(subagents.runner))
+                .with_runs(subagents.runs)
+                .with_steer(steer_queue.clone(), steer_arrived)
+                .with_max_concurrency(
+                    Config::global()
+                        .get_param::<NonZeroUsize>("GOOSE_MAX_CONCURRENT_SUBAGENTS")
+                        .unwrap_or(NonZeroUsize::new(5).unwrap()),
+                ),
         ),
+        Arc::new(AgentMailOperation::new(session_manager.agent_mail())),
         Arc::new(SteerOperation::new(steer_queue)),
         Arc::new(ToolPairCompactionOperation::new(
             provider.clone(),

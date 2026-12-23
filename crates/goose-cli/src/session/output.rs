@@ -306,6 +306,23 @@ pub fn set_thinking_message(s: &String) {
     }
 }
 
+/// Shows what a subagent is doing in the thinking indicator, if there is one. Returns whether
+/// `message` was such a notice; it must not interrupt the output or enter the conversation.
+pub fn show_subagent_progress(message: &Message) -> bool {
+    let [MessageContent::SystemNotification(notification)] = message.content.as_slice() else {
+        return false;
+    };
+    let is_progress = notification.notification_type == SystemNotificationType::ProgressMessage
+        && notification
+            .data
+            .as_ref()
+            .is_some_and(|data| data.get("subagent").is_some());
+    if is_progress {
+        set_thinking_message(&notification.msg);
+    }
+    is_progress
+}
+
 const LEGACY_FINAL_OUTPUT_TOOL_NAME: &str = "recipe__final_output";
 
 fn is_final_output_request(req: &ToolRequest) -> bool {

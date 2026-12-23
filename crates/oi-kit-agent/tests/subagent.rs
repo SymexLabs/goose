@@ -11,7 +11,10 @@ use oi_kit_agent::operation::{
     ConversationEffect, Emitter, Operation, OperationResult, OperationStream,
 };
 use oi_kit_agent::subagent::{SubagentOperation, SubagentOutcome, SubagentRunner, SubagentUpdate};
-use oi_kit_provider_types::conversation::{message::Message, Conversation};
+use oi_kit_provider_types::conversation::{
+    message::{Message, MessageErrorKind},
+    Conversation,
+};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -94,7 +97,7 @@ impl SubagentRunner<Parent> for FakeRunner {
         &self,
         _parent_session: &Parent,
         subagent_session_id: &str,
-        _cancel: CancellationToken,
+        _emit: &Emitter,
     ) -> OperationStream<'static, SubagentUpdate> {
         self.started
             .lock()
@@ -491,4 +494,138 @@ async fn concurrency_limit_queues_subagents_until_a_slot_is_available() {
 
     assert!(run_once(&operation, &messages).await.is_empty());
     assert_eq!(runner.started(), ["a", "b", "c"]);
+}
+
+fn wake(text: &str) -> SubagentUpdate {
+    SubagentUpdate::Wake(Message::user().with_text(text).with_visibility(false, true))
+}
+
+#[tokio::test]
+async fn a_wake_lets_the_parent_answer_before_it_waits_again() {
+    let runner = Arc::new(FakeRunner::default());
+    let child = runner.running("a");
+    let operation = operation(&runner);
+    let mut messages = vec![start(&["a"])];
+
+    child.0.send(wake("question")).unwrap();
+    messages.extend(run_once(&operation, &messages).await);
+    assert_eq!(texts(&messages)[1], "question");
+    assert!(run_once(&operation, &messages).await.is_empty());
+
+    messages.push(Message::assistant().with_text("answer"));
+    assert!(run_once(&operation, &messages).now_or_never().is_none());
+    child.finish(SubagentOutcome::Completed("done".to_string()));
+    let result = run_once(&operation, &messages).await;
+    assert_eq!(texts(&result), ["Subagent a completed: done"]);
+}
+
+#[tokio::test]
+async fn user_guidance_interrupts_the_wait() {
+    let runner = Arc::new(FakeRunner::default());
+    let _child = runner.running("a");
+    let queue = oi_kit_agent::steer::SteerQueue::default();
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let operation = operation(&runner).with_steer(queue.clone(), arrived.clone());
+    let messages = [start(&["a"])];
+
+    assert!(run_once(&operation, &messages).now_or_never().is_none());
+    arrived.notify_one();
+    assert!(run_once(&operation, &messages).now_or_never().is_none());
+    queue
+        .lock()
+        .await
+        .push_back(Message::user().with_text("hi"));
+    arrived.notify_one();
+    assert!(run_once(&operation, &messages).await.is_empty());
+}
+
+struct BackgroundRunner(Arc<FakeRunner>);
+
+#[async_trait]
+impl SubagentRunner<Parent> for BackgroundRunner {
+    fn requested_subagent_session_ids(&self, parent: &Parent, message: &Message) -> Vec<String> {
+        self.0.requested_subagent_session_ids(parent, message)
+    }
+
+    fn runs_in_background(&self, _message: &Message, _subagent_session_id: &str) -> bool {
+        true
+    }
+
+    async fn start(
+        &self,
+        parent: &Parent,
+        subagent_session_id: &str,
+        emit: &Emitter,
+    ) -> OperationStream<'static, SubagentUpdate> {
+        self.0.start(parent, subagent_session_id, emit).await
+    }
+}
+
+#[tokio::test]
+async fn background_subagents_only_block_a_parent_with_nothing_left_to_do() {
+    let runner = Arc::new(FakeRunner::default());
+    let child = runner.running("a");
+    let operation = SubagentOperation::new(Arc::new(BackgroundRunner(runner.clone())));
+    let mut messages = vec![start(&["a"])];
+
+    assert!(run_once(&operation, &messages).await.is_empty());
+    assert_eq!(runner.started(), ["a"]);
+
+    messages.push(Message::assistant().with_text("working on something else"));
+    assert!(run_once(&operation, &messages).now_or_never().is_none());
+
+    child.finish(SubagentOutcome::Completed("done".to_string()));
+    messages.extend(run_once(&operation, &messages).await);
+    assert_eq!(texts(&messages)[2], "Subagent a completed: done");
+    assert!(run_once(&operation, &messages).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_foreground_subagent_requested_while_answering_is_waited_for() {
+    let runner = Arc::new(FakeRunner::default());
+    let child = runner.running("a");
+    let operation = operation(&runner);
+    let messages = [Message::user().with_text("hi").with_steer(), start(&["a"])];
+
+    assert!(run_once(&operation, &messages).now_or_never().is_none());
+    child.finish(SubagentOutcome::Completed("done".to_string()));
+    assert_eq!(
+        texts(&run_once(&operation, &messages).await),
+        ["Subagent a completed: done"]
+    );
+}
+
+#[tokio::test]
+async fn updates_wait_while_the_parent_ends_on_an_error() {
+    let runner = Arc::new(FakeRunner::default());
+    let child = runner.running("a");
+    let operation = SubagentOperation::new(Arc::new(BackgroundRunner(runner.clone())));
+    let mut messages = vec![start(&["a"])];
+    assert!(run_once(&operation, &messages).await.is_empty());
+
+    child.finish(SubagentOutcome::Completed("done".to_string()));
+    messages.push(Message::assistant().with_error(MessageErrorKind::Other, "no credits"));
+    assert!(run_once(&operation, &messages).await.is_empty());
+}
+
+#[tokio::test]
+async fn stopping_keeps_messages_the_parent_has_not_read() {
+    let runner = Arc::new(FakeRunner::default());
+    let child = runner.running("a");
+    let operation = operation(&runner);
+    let messages = [start(&["a"])];
+    assert!(run_once(&operation, &messages).now_or_never().is_none());
+
+    child.0.send(wake("question")).unwrap();
+    let effects = Operation::<Parent, ConversationEffect>::finalize_cancellation(
+        &operation,
+        &Parent,
+        &Conversation::new_unvalidated(messages.to_vec()),
+        &emitter(),
+    )
+    .await;
+    assert_eq!(
+        texts(&appended(effects)),
+        ["question", "Subagent a was cancelled before it finished."]
+    );
 }

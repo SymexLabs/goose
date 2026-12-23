@@ -1,7 +1,9 @@
+mod agents;
 mod app;
 mod composer;
 mod dialog;
 mod markdown;
+mod queue;
 mod screen;
 mod text;
 mod transcript;

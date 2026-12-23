@@ -54,13 +54,20 @@ impl Dialog {
         }
     }
 
-    pub fn permission(request: &ToolConfirmationRequest) -> Self {
+    /// `asker` names the subagent that wants to run the tool, if it is not the main agent.
+    pub fn permission(request: &ToolConfirmationRequest, asker: Option<&str>) -> Self {
         let (extension, tool) = match request.tool_name.rsplit_once("__") {
             Some((extension, tool)) => (Some(extension), tool),
             None => (None, request.tool_name.as_str()),
         };
 
-        let mut title = Line::new(visible(&humanize(tool)), plain().bold());
+        let mut title = match asker {
+            Some(asker) => {
+                Line::new(visible(asker), accent().bold()).span(" wants to run ", plain())
+            }
+            None => Line::default(),
+        };
+        title.push(visible(&humanize(tool)), plain().bold());
         if let Some(extension) = extension {
             title.push(format!("  {}", visible(extension)), dim());
         }
@@ -525,12 +532,15 @@ mod tests {
     #[test]
     fn security_prompt_removes_always_allow_and_keeps_mapping() {
         let arguments = json!({"command": "ls"});
-        let normal = Dialog::permission(&request("developer__shell", arguments.clone(), None));
+        let normal =
+            Dialog::permission(&request("developer__shell", arguments.clone(), None), None);
         assert_eq!(normal.permission_at(1), Some(Permission::AlwaysAllow));
         assert_eq!(normal.permission_at(3), Some(Permission::Cancel));
 
-        let mut flagged =
-            Dialog::permission(&request("developer__shell", arguments, Some("Looks risky")));
+        let mut flagged = Dialog::permission(
+            &request("developer__shell", arguments, Some("Looks risky")),
+            None,
+        );
         let picked: Vec<_> = ['1', '2', '3', '4']
             .into_iter()
             .map(|digit| {
@@ -550,6 +560,15 @@ mod tests {
         let text = rendered(&flagged, 80, 30);
         assert!(text.contains("Looks risky"));
         assert!(!text.contains("don't ask again"));
+    }
+
+    #[test]
+    fn title_names_the_asking_agent_only_for_subagents() {
+        let request = request("developer__shell", json!({"command": "ls"}), None);
+        let subagent = rendered(&Dialog::permission(&request, Some("docs")), 60, 30);
+        assert!(subagent.contains("docs wants to run Shell"));
+        let main = rendered(&Dialog::permission(&request, None), 60, 30);
+        assert!(main.contains("│ Shell") && !main.contains("wants to run"));
     }
 
     #[test]
@@ -580,7 +599,8 @@ mod tests {
             .map(|i| format!("echo line-{i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let mut dialog = Dialog::permission(&request("shell", json!({"command": command}), None));
+        let mut dialog =
+            Dialog::permission(&request("shell", json!({"command": command}), None), None);
         for max_rows in 6..24 {
             let text = rendered(&dialog, 60, max_rows);
             assert!(text.contains("more rows (PgUp/PgDn)"), "{max_rows}\n{text}");
@@ -597,7 +617,7 @@ mod tests {
 
     #[test]
     fn narrow_rows_fit_and_hidden_characters_are_shown() {
-        let edit = Dialog::permission(&request(
+        let edit_request = request(
             "developer__edit",
             json!({
                 "path": "a/very/long/path/that/does/not/fit/in/thirty/columns.rs",
@@ -606,16 +626,14 @@ mod tests {
                 "extra": {"nested": [1, 2]}
             }),
             Some("A fairly long security prompt that has to wrap"),
-        ));
+        );
+        let edit = Dialog::permission(&edit_request, None);
         let text = rendered(&edit, 30, 60);
         assert!(text.contains("- 日本語") && text.contains("+ short"));
         assert!(text.contains("\"nested\""));
 
-        let sneaky = Dialog::permission(&request(
-            "shell",
-            json!({"command": "ls\r\u{1b}[2K\u{202e}x"}),
-            None,
-        ));
+        let sneaky_request = request("shell", json!({"command": "ls\r\u{1b}[2K\u{202e}x"}), None);
+        let sneaky = Dialog::permission(&sneaky_request, None);
         assert!(rendered(&sneaky, 60, 20).contains(r"ls\r\u{1b}[2K\u{202e}x"));
     }
 }

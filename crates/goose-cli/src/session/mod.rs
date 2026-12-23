@@ -1446,6 +1446,8 @@ impl CliSession {
             tokio::select! {
                 result = stream.next() => {
                     match result {
+                        Some(Ok(AgentEvent::Message(message)))
+                            if output::show_subagent_progress(&message) => {}
                         Some(Ok(AgentEvent::Message(message))) => {
                             if first_token_at.is_none() && message_has_text(&message) {
                                 first_token_at = Some(Instant::now());
@@ -1730,7 +1732,10 @@ impl CliSession {
     }
 
     async fn record_cancelled_tool_call(&mut self, request_id: String) -> Result<()> {
-        if has_tool_response(&self.messages, &request_id) {
+        // A subagent's request is not part of this conversation.
+        if !has_tool_request(&self.messages, &request_id)
+            || has_tool_response(&self.messages, &request_id)
+        {
             return Ok(());
         }
         let mut response_message = Message::user();
@@ -2198,6 +2203,14 @@ async fn drain_stopped_run(
             _ => {}
         }
     }
+}
+
+fn has_tool_request(messages: &Conversation, request_id: &str) -> bool {
+    messages.iter().any(|message| {
+        message.content.iter().any(|content| {
+            matches!(content, MessageContent::ToolRequest(request) if request.id == request_id)
+        })
+    })
 }
 
 fn has_tool_response(messages: &Conversation, request_id: &str) -> bool {

@@ -142,6 +142,7 @@ impl StateMachineServices {
                 },
                 CancellationToken::new(),
                 self.runtime.steer_queue(session_id),
+                super::services::TurnSubagents::new(self),
                 tool_snapshot,
             )
             .await?;

@@ -38,6 +38,8 @@ pub struct Transcript {
     thinking: Option<String>,
     status: Option<String>,
     tools: Vec<RunningTool>,
+    /// Notices from subagents that arrived in the middle of the assistant's text.
+    held_notices: Vec<String>,
 }
 
 impl Transcript {
@@ -59,6 +61,7 @@ impl Transcript {
             thinking: None,
             status: None,
             tools: Vec::new(),
+            held_notices: Vec::new(),
         }
     }
 
@@ -122,6 +125,11 @@ impl Transcript {
                         SystemNotificationType::ThinkingMessage
                         | SystemNotificationType::ProgressMessage => {
                             self.status = Some(notification.msg.clone());
+                        }
+                        SystemNotificationType::InlineMessage
+                            if self.text_started || !self.text.is_empty() =>
+                        {
+                            self.held_notices.push(notification.msg.clone());
                         }
                         SystemNotificationType::InlineMessage => {
                             self.end_cell(width, &mut rows);
@@ -203,6 +211,9 @@ impl Transcript {
             rows.extend(thinking_rows(thinking, self.verbose, width));
         }
         rows.extend(self.tail_rows(width));
+        for notice in &self.held_notices {
+            rows.extend(notice_lines(notice, width));
+        }
         for tool in &self.tools {
             let status = tool.status.as_deref().unwrap_or("Running…");
             rows.extend(tool_rows(&tool.request, dim(), width, |width| {
@@ -213,6 +224,13 @@ impl Transcript {
             rows.extend(marked_lines(Line::new("✻ ", dim()), status, dim(), width));
         }
         rows.split_off(rows.len().saturating_sub(max_rows))
+    }
+
+    /// The model finished one response, while the turn may go on.
+    pub fn end_response(&mut self, width: usize) -> Vec<Line> {
+        let mut rows = Vec::new();
+        self.end_cell(width, &mut rows);
+        rows
     }
 
     pub fn finish(&mut self, width: usize) -> Vec<Line> {
@@ -277,6 +295,9 @@ impl Transcript {
     fn end_cell(&mut self, width: usize, rows: &mut Vec<Line>) {
         self.end_thinking(width, rows);
         self.end_text(width, rows);
+        for notice in self.held_notices.drain(..) {
+            rows.extend(notice_lines(&notice, width));
+        }
     }
 
     fn tail_rows(&self, width: usize) -> Vec<Line> {
@@ -446,7 +467,11 @@ fn tool_header(request: &ToolRequest, bullet: ContentStyle, width: usize) -> Lin
     };
     header.push(name, plain().bold());
 
-    let summary = argument_summary(call.arguments.as_ref());
+    let arguments = call.arguments.as_ref();
+    let summary = arguments
+        .filter(|_| parts.tool_name == "delegate")
+        .and_then(|arguments| arguments.get("name")?.as_str())
+        .map_or_else(|| argument_summary(arguments), str::to_string);
     if !summary.is_empty() {
         let room = width.saturating_sub(header.width() + 2);
         header.push("(", plain());
@@ -731,6 +756,32 @@ mod tests {
     }
 
     #[test]
+    fn delegations_are_headed_by_the_agent_name() {
+        let mut transcript = transcript();
+        let delegate = json!({"instructions": "Write the docs", "name": "docs"});
+        transcript.push(&request("a", "delegate", delegate), 40);
+        assert_eq!(text(&transcript.live(40, 10))[1], "⏺ Delegate(docs)");
+    }
+
+    #[test]
+    fn multi_line_agent_messages_hang_under_their_marker() {
+        let mail = Message::assistant().with_system_notification(
+            SystemNotificationType::InlineMessage,
+            "docs → api: first line\n\nthe second line wraps here\n",
+        );
+        assert_eq!(
+            text(&transcript().push(&mail, 24)),
+            [
+                "",
+                "· docs → api: first line",
+                "",
+                "  the second line wraps",
+                "  here"
+            ]
+        );
+    }
+
+    #[test]
     fn unanswered_tools_are_marked_interrupted() {
         let mut transcript = transcript();
         transcript.push(&request("a", "shell", json!({"command": "sleep 9"})), 40);
@@ -766,5 +817,19 @@ mod tests {
         for row in rows {
             assert!(row.width() <= width, "{:?}", row.text());
         }
+    }
+
+    #[test]
+    fn a_notice_does_not_split_streaming_text() {
+        let mut transcript = Transcript::with_min_priority(0.0);
+        let text = |text: &str| Message::assistant().with_text(text);
+        let notice = Message::assistant()
+            .with_system_notification(SystemNotificationType::InlineMessage, "docs → api: hi");
+        let mut rows = transcript.push(&text("Agents "), 80);
+        rows.extend(transcript.push(&notice, 80));
+        rows.extend(transcript.push(&text("are running"), 80));
+        rows.extend(transcript.end_response(80));
+        let shown: Vec<_> = rows.iter().map(Line::text).collect();
+        assert_eq!(shown, ["", "⏺ Agents are running", "", "· docs → api: hi"]);
     }
 }

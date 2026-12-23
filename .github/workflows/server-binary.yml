@@ -1,0 +1,93 @@
+name: Server binary
+
+# Static Linux binaries of main, so that a server can install goose without compiling it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/server-binary.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: server-binary
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository != 'aaif-goose/goose'
+    name: Build (${{ matrix.architecture }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - architecture: x86_64
+            runner: ubuntu-22.04
+          - architecture: aarch64
+            runner: ubuntu-22.04-arm
+    env:
+      TARGET: ${{ matrix.architecture }}-unknown-linux-musl
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev libxcb1-dev musl-tools
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          key: server-${{ matrix.architecture }}
+
+      - name: Build
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          source ./bin/activate-hermit
+          rustup target add "$TARGET"
+          cargo build --release --locked --target "$TARGET" -p goose-cli --bin goose \
+            --no-default-features --features portable-default
+
+      - name: Package
+        run: |
+          "target/$TARGET/release/goose" --version
+          tar -czf "goose-$TARGET.tar.gz" -C "target/$TARGET/release" goose
+          sha256sum "goose-$TARGET.tar.gz" > "goose-$TARGET.tar.gz.sha256"
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: goose-${{ matrix.architecture }}
+          path: goose-*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          merge-multiple: true
+
+      - name: Replace the server-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view server-latest >/dev/null 2>&1 ||
+            gh release create server-latest --prerelease --target "$GITHUB_SHA" \
+              --title "Server binary" --notes "Latest build of main for Linux servers."
+          gh release upload server-latest goose-*.tar.gz* --clobber
+          gh release edit server-latest --notes "Built from $GITHUB_SHA."
